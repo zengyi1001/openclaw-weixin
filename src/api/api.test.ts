@@ -163,6 +163,13 @@ describe("getUpdates", () => {
     expect(receivedSignal?.aborted).toBe(true);
     expect(result.ret).toBe(0);
   });
+
+  it("sends Connection: close so long-poll sockets are never reused by subsequent WebSocket upgrades", async () => {
+    mockFetch.mockResolvedValueOnce(mockResponse({ ret: 0, msgs: [] }));
+    await getUpdates({ baseUrl: "https://api.example.com", token: "tok" });
+    const [, opts] = mockFetch.mock.calls[0];
+    expect(opts.headers.Connection).toBe("close");
+  });
 });
 
 describe("getUploadUrl", () => {

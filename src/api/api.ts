@@ -261,6 +261,10 @@ function buildHeaders(opts: { token?: string }): Record<string, string> {
   return headers;
 }
 
+export function buildRequestHeaders(opts: { token?: string }): Record<string, string> {
+  return buildHeaders(opts);
+}
+
 /**
  * Classify a fetch-level error into a category for logging / diagnostics.
  * This does NOT cover HTTP-level errors (4xx/5xx) — those are thrown separately.
@@ -405,12 +409,16 @@ export async function apiPostFetch(params: {
   timeoutMs?: number;
   label: string;
   abortSignal?: AbortSignal;
+  extraHeaders?: Record<string, string>;
 }): Promise<string> {
   const base = ensureTrailingSlash(params.baseUrl);
   const url = new URL(params.endpoint, base);
   const routeTag = loadConfigRouteTag();
   appendCradleHostname(url, routeTag);
-  const hdrs = buildHeaders({ token: params.token });
+  const hdrs = {
+    ...buildHeaders({ token: params.token }),
+    ...params.extraHeaders,
+  };
   logger.debug(`POST ${redactUrl(url.toString())} body=${redactBody(params.body)}`);
 
   const controller = params.timeoutMs !== undefined ? new AbortController() : undefined;
@@ -479,6 +487,11 @@ export async function getUpdates(
       timeoutMs: timeout,
       label: "getUpdates",
       abortSignal: params.abortSignal,
+      // Prevent Node/undici from returning a long-polling socket to the shared HTTP/1.1
+      // keep-alive pool. AE Proxy marks that client_id with `base.long_polling = true`
+      // for the lifetime of the TCP connection, which causes DirectNotify(cmd=123) frames
+      // to be dropped if a subsequent WebSocket upgrade reuses the same pooled socket.
+      extraHeaders: { Connection: "close" },
     });
     const resp = parseWeixinApiJson<GetUpdatesResp>(rawText);
     return resp;

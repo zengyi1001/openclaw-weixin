@@ -36,7 +36,7 @@ vi.mock("../messaging/error-notice.js", () => ({ flushWeixinErrorNotices: mocks.
 vi.mock("../util/logger.js", () => ({
   logger: { ...mocks.log, withAccount: () => mocks.log },
 }));
-import { monitorWeixinProvider } from "./monitor.js";
+import { MessageIdDedupeSet, monitorWeixinProvider, resolveTransportMode } from "./monitor.js";
 
 let stateRoot: string;
 beforeEach(() => {
@@ -277,5 +277,51 @@ describe("monitor connection status", () => {
 
     expect(setStatus).toHaveBeenCalledWith(expect.objectContaining({ connected: true }));
     expect(setStatus).toHaveBeenLastCalledWith({ accountId: "test-account", connected: false });
+  });
+});
+
+describe("resolveTransportMode", () => {
+  it("defaults to longpolling and respects account > channel > explicit precedence", () => {
+    expect(resolveTransportMode({} as any, "acc1")).toBe("longpolling");
+    expect(
+      resolveTransportMode(
+        { channels: { "openclaw-weixin": { transportMode: "auto" } } } as any,
+        "acc1",
+      ),
+    ).toBe("auto");
+    expect(
+      resolveTransportMode(
+        {
+          channels: {
+            "openclaw-weixin": {
+              transportMode: "auto",
+              accounts: { acc1: { transportMode: "websocket" } },
+            },
+          },
+        } as any,
+        "acc1",
+      ),
+    ).toBe("websocket");
+    expect(
+      resolveTransportMode(
+        { channels: { "openclaw-weixin": { transportMode: "auto" } } } as any,
+        "acc1",
+        "longpolling",
+      ),
+    ).toBe("longpolling");
+  });
+});
+
+describe("MessageIdDedupeSet", () => {
+  it("deduplicates seen ids and evicts oldest entries beyond maxSize", () => {
+    const dedupe = new MessageIdDedupeSet(2);
+    expect(dedupe.hasOrAdd(undefined)).toBe(false);
+    expect(dedupe.hasOrAdd("")).toBe(false);
+    expect(dedupe.hasOrAdd("100")).toBe(false);
+    expect(dedupe.hasOrAdd("100")).toBe(true);
+    expect(dedupe.hasOrAdd(100)).toBe(true);
+    expect(dedupe.hasOrAdd("200")).toBe(false);
+    expect(dedupe.hasOrAdd("300")).toBe(false);
+    expect(dedupe.hasOrAdd("100")).toBe(false);
   });
 });

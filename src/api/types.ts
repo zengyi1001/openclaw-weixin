@@ -229,6 +229,8 @@ export interface GetUpdatesResp {
   get_updates_buf?: string;
   /** Server-suggested timeout (ms) for the next getUpdates long-poll. */
   longpolling_timeout_ms?: number;
+  /** Whether more messages remain beyond this batch (used by WS Sync Relay Path B pagination). */
+  has_more?: boolean;
 }
 
 /** SendMessage request: wraps a single WeixinMessage. */

@@ -17,6 +17,8 @@ const weixinAccountSchema = z.object({
   baseUrl: z.string().default(DEFAULT_BASE_URL),
   cdnBaseUrl: z.string().default(CDN_BASE_URL),
   routeTag: z.number().optional(),
+  /** Updates transport mode: longpolling (default), websocket, or auto (WS with LP fallback). */
+  transportMode: z.enum(["longpolling", "websocket", "auto"]).default("longpolling"),
   /**
    * Origin of `botrealnameverifycgi`. Include the port when it is not 443,
    * for example `http://10.x.x.x:8088`. The CGI path stays fixed.

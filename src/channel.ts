@@ -204,6 +204,13 @@ export const weixinPlugin: ChannelPlugin<ResolvedWeixinAccount> = {
       type: "object",
       additionalProperties: false,
       properties: {
+        transportMode: {
+          type: "string",
+          enum: ["longpolling", "websocket", "auto"],
+          default: "longpolling",
+          description:
+            "Updates transport mode: longpolling (default), websocket, or auto (WS with LP fallback).",
+        },
         replyProgressMessages: {
           type: "boolean",
           default: true,
