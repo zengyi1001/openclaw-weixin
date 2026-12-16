@@ -57,6 +57,8 @@ export class LongPollingTransport implements UpdatesTransport {
         const resp = await getUpdates({
           baseUrl: this.opts.baseUrl,
           token: this.opts.token,
+          accountId: this.opts.accountId,
+          routeTag: this.opts.routeTag,
           get_updates_buf: cursor,
           timeoutMs: nextTimeoutMs,
           abortSignal: signal,

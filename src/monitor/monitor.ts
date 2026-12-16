@@ -21,7 +21,6 @@ import type { Logger } from "../util/logger.js";
 import { createInboundBatcher, resolveInboundBatchWindowMs } from "./inbound-batcher.js";
 
 const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
-const MAX_SEEN_MESSAGE_IDS = 2_000;
 
 export type MonitorWeixinOpts = {
   baseUrl: string;
@@ -69,47 +68,6 @@ export function resolveTransportMode(
     return topMode;
   }
   return "longpolling";
-}
-
-/**
- * Bounded insertion-order deduplication set for inbound `message_id`s.
- * Ensures at-least-once transport replays (reconnects, WS<->LP switches) do not
- * duplicate user-visible message handling.
- */
-export class MessageIdDedupeSet {
-  private readonly seen = new Set<string>();
-  private readonly maxSize: number;
-
-  constructor(maxSize = MAX_SEEN_MESSAGE_IDS) {
-    this.maxSize = maxSize;
-  }
-
-  /** Returns true if `id` is already recorded without mutating the set. */
-  has(id: string | number | undefined): boolean {
-    if (id === undefined || id === null || id === "") return false;
-    return this.seen.has(String(id));
-  }
-
-  /** Records `id` into the bounded deduplication set. */
-  add(id: string | number | undefined): void {
-    if (id === undefined || id === null || id === "") return;
-    const key = String(id);
-    if (this.seen.has(key)) return;
-    this.seen.add(key);
-    if (this.seen.size > this.maxSize) {
-      const oldest = this.seen.values().next().value;
-      if (oldest !== undefined) {
-        this.seen.delete(oldest);
-      }
-    }
-  }
-
-  /** Returns true if `id` was already seen; otherwise records it and returns false. */
-  hasOrAdd(id: string | number | undefined): boolean {
-    if (this.has(id)) return true;
-    this.add(id);
-    return false;
-  }
 }
 
 /**
@@ -170,7 +128,6 @@ export async function monitorWeixinProvider(opts: MonitorWeixinOpts): Promise<vo
   }
 
   const configManager = new WeixinConfigManager({ baseUrl, token, abortSignal }, log);
-  const dedupeSet = new MessageIdDedupeSet();
 
   let fatalError: InboundJournalError | undefined;
   const stopForPersistenceError = (error: InboundJournalError): void => {
@@ -287,11 +244,7 @@ export async function monitorWeixinProvider(opts: MonitorWeixinOpts): Promise<vo
   });
 
   try {
-    const pending = journal.pending();
-    for (const msg of pending) {
-      dedupeSet.add(msg.message_id);
-    }
-    await deliver(pending);
+    await deliver(journal.pending());
     await transport.run(
       {
         getCursor: () => getUpdatesBuf,
@@ -327,29 +280,12 @@ export async function monitorWeixinProvider(opts: MonitorWeixinOpts): Promise<vo
         onBatch: async (resp) => {
           if (abortSignal.aborted) return;
           noticeRecovery = flushWeixinErrorNotices({ config, accountId, abortSignal, errLog });
-          const pollTime = Date.now();
-          setStatus?.({
-            accountId,
-            connected: true,
-            lastConnectedAt: pollTime,
-            lastEventAt: pollTime,
-            lastError: null,
-          });
-          const rawMsgs = resp.msgs ?? [];
-          const freshMsgs: WeixinMessage[] = [];
-          for (const msg of rawMsgs) {
-            if (dedupeSet.has(msg.message_id)) {
-              aLog.debug(`Skipping duplicate message_id=${String(msg.message_id)}`);
-              continue;
-            }
-            freshMsgs.push(msg);
-          }
-          const nextCursor = selectMonotonicCursor(getUpdatesBuf, resp.get_updates_buf);
+          const nextCursor =
+            transportMode === "longpolling"
+              ? resp.get_updates_buf
+              : selectMonotonicCursor(getUpdatesBuf, resp.get_updates_buf);
           try {
-            const list = journal.accept(freshMsgs, nextCursor);
-            for (const msg of list) {
-              dedupeSet.add(msg.message_id);
-            }
+            const list = journal.accept(resp.msgs ?? [], nextCursor);
             getUpdatesBuf = journal.cursor;
             await deliver(list);
           } catch (err) {

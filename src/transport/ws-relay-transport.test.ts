@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { GetUpdatesResp } from "../api/types.js";
 import { redactBody } from "../util/redact.js";
 
+import { createUpdatesTransport, sleepWithAbort } from "./index.js";
 import type { WebSocketLike } from "./types.js";
 import { extractCursorSeq, selectMonotonicCursor } from "./ws-frame-codec.js";
 import { WebSocketRelayTransport, buildWsUrl } from "./ws-relay-transport.js";
@@ -57,7 +58,7 @@ class MockWebSocket implements WebSocketLike {
 }
 
 describe("WebSocketRelayTransport", () => {
-  it("builds wss/ws URLs from http/https baseUrl", () => {
+  it("builds wss/ws URLs from http/https baseUrl and appends _cradle_hostname for routeTag", () => {
     expect(buildWsUrl("https://ilinkai.weixin.qq.com", "/ilink/bot/ws")).toEqual({
       wsUrl: "wss://ilinkai.weixin.qq.com/ilink/bot/ws",
       host: "ilinkai.weixin.qq.com",
@@ -65,6 +66,10 @@ describe("WebSocketRelayTransport", () => {
     expect(buildWsUrl("http://127.0.0.1:8080", "ilink/bot/ws")).toEqual({
       wsUrl: "ws://127.0.0.1:8080/ilink/bot/ws",
       host: "127.0.0.1:8080",
+    });
+    expect(buildWsUrl("https://ilinkai.weixin.qq.com", "/ilink/bot/ws", "10086")).toEqual({
+      wsUrl: "wss://ilinkai.weixin.qq.com/ilink/bot/ws?_cradle_hostname=g10086",
+      host: "ilinkai.weixin.qq.com",
     });
   });
 
@@ -290,6 +295,7 @@ describe("WebSocketRelayTransport", () => {
     mockWs.emitOpen();
     expect(mockWs.sent).toHaveLength(1);
     expect(JSON.parse(mockWs.sent[0]).http.header.SKRouteTag).toBe("10086");
+    expect(JSON.parse(mockWs.sent[0]).http.query).toBe("_cradle_hostname=g10086");
 
     // Initial Path B returns empty -> enters RELAY_WAIT
     mockWs.emitMessage({
@@ -840,11 +846,84 @@ describe("WebSocketRelayTransport", () => {
     expect(selectMonotonicCursor(oldTokSeq100, newTokSeq70)).toBe(newTokSeq70);
     // Corrupt non-protobuf cursor must NOT overwrite valid protobuf cursor
     expect(selectMonotonicCursor(oldTokSeq100, "not-base64!!!")).toBe(oldTokSeq100);
+    // Corrupt cursor with valid token field but missing sync_buf must NOT overwrite valid cursor
+    const tokOnlyBytes = Buffer.from("tok-old", "utf-8");
+    const tokenOnlySame = Buffer.concat([
+      Buffer.from([0x12, tokOnlyBytes.length]),
+      tokOnlyBytes,
+    ]).toString("base64");
+    expect(selectMonotonicCursor(oldTokSeq100, tokenOnlySame)).toBe(oldTokSeq100);
+    // Legacy cursor without token rotates cleanly to tokenized cursor with valid seq
+    const noTokSeq100 = makeCursor(100n);
+    expect(selectMonotonicCursor(noTokSeq100, newTokSeq70)).toBe(newTokSeq70);
 
     // Plain-text Bearer token & JSON get_updates_buf redaction
     expect(redactBody("auth failed: Bearer secret-bot-token-12345 on upstream")).toBe(
       "auth failed: Bearer <redacted> on upstream",
     );
+  });
+
+  it("does not fire idle keepalive timer concurrently while a slow Path A onBatch is running", async () => {
+    const mockWs = new MockWebSocket();
+    const controller = new AbortController();
+    let cursor = "c0";
+    let releasePathA!: () => void;
+
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-idle",
+      wsIdleKeepaliveMs: 80,
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => cursor,
+        onBatch: async (resp) => {
+          if (resp.msgs && resp.msgs.length > 0) {
+            await new Promise<void>((r) => {
+              releasePathA = r;
+            });
+          }
+          if (resp.get_updates_buf) cursor = resp.get_updates_buf;
+        },
+        onStaleToken: async () => {},
+      },
+      controller.signal,
+    );
+
+    mockWs.emitOpen();
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c1", has_more: false }),
+    });
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"), { interval: 5 });
+
+    // Path A push arrives and blocks in onBatch longer than wsIdleKeepaliveMs (80ms).
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 1,
+      scene: "notify",
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 55 }], get_updates_buf: "c2" }),
+    });
+    await vi.waitFor(() => expect(typeof releasePathA).toBe("function"), { interval: 5 });
+
+    // Wait ~2x wsIdleKeepaliveMs while onBatch is suspended: NO concurrent Path B may be sent!
+    await new Promise((r) => setTimeout(r, 150));
+    expect(mockWs.sent).toHaveLength(1);
+
+    // Release onBatch -> Path B ACK is sent with updated cursor "c2".
+    releasePathA();
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2), { interval: 5 });
+    expect(JSON.parse(JSON.parse(mockWs.sent[1]!).content).get_updates_buf).toBe("c2");
+
+    controller.abort();
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
   });
 
   it("recovers from stale notify relay nonce (HTTP 403 and ret=-403) via Path B pull without closing WS", async () => {
@@ -937,5 +1016,623 @@ describe("WebSocketRelayTransport", () => {
     const outcome = await sessionPromise;
     expect(outcome.aborted).toBe(true);
     expect(outcome.receivedValidResponse).toBe(true);
+  });
+
+  it("does not fire idle keepalive timer when Path A frame queues behind a slow Path B onBatch", async () => {
+    const mockWs = new MockWebSocket();
+    const controller = new AbortController();
+    let releasePathB!: () => void;
+    let releasePathA!: () => void;
+    let cursor = "c0";
+    let batchNum = 0;
+
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-queued-idle",
+      wsIdleKeepaliveMs: 60,
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => cursor,
+        onBatch: async (resp) => {
+          batchNum += 1;
+          if (batchNum === 1) {
+            await new Promise<void>((r) => {
+              releasePathB = r;
+            });
+          } else if (batchNum === 2) {
+            await new Promise<void>((r) => {
+              releasePathA = r;
+            });
+          }
+          if (resp.get_updates_buf) cursor = resp.get_updates_buf;
+        },
+        onStaleToken: async () => {},
+      },
+      controller.signal,
+    );
+
+    mockWs.emitOpen();
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 1 }], get_updates_buf: "c1" }),
+    });
+    await vi.waitFor(() => expect(typeof releasePathB).toBe("function"), { interval: 5 });
+
+    // Path A frame arrives and queues behind suspended Path B onBatch.
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 1,
+      scene: "notify",
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 2 }], get_updates_buf: "c2" }),
+    });
+
+    // Release Path B -> queued Path A starts immediately; state must NOT arm idleTimer during Path A onBatch.
+    releasePathB();
+    await vi.waitFor(() => expect(typeof releasePathA).toBe("function"), { interval: 5 });
+
+    // Wait > 2x wsIdleKeepaliveMs while queued Path A onBatch is suspended -> no concurrent Path B!
+    await new Promise((r) => setTimeout(r, 140));
+    expect(mockWs.sent).toHaveLength(1);
+
+    releasePathA();
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2), { interval: 5 });
+    expect(JSON.parse(JSON.parse(mockWs.sent[1]!).content).get_updates_buf).toBe("c2");
+
+    controller.abort();
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
+  });
+
+  it("handles pre-aborted signal, factory errors, handshake timeout, request timeout, send error, onError, HTTP/API errors, and onBatch failure", async () => {
+    // 1. Pre-aborted signal
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const t0 = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => new MockWebSocket(),
+    });
+    expect(
+      await t0.runSessionOnce(
+        { getCursor: () => "", onBatch: async () => {}, onStaleToken: async () => {} },
+        preAborted.signal,
+      ),
+    ).toMatchObject({ aborted: true, connected: false });
+
+    // 2. webSocketFactory throws
+    const tFactoryErr = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => {
+        throw new Error("ctor boom");
+      },
+    });
+    const factoryOutcome = await tFactoryErr.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    expect(factoryOutcome.error?.reason).toBe("handshake_failed");
+
+    // 3. Handshake timeout
+    const wsTimeout = new MockWebSocket();
+    const tHandshakeTimeout = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      wsConnectTimeoutMs: 20,
+      webSocketFactory: () => wsTimeout,
+    });
+    const handshakeOutcome = await tHandshakeTimeout.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    expect(handshakeOutcome.error?.reason).toBe("handshake_failed");
+
+    // 4. Path B request timeout
+    const wsReqTimeout = new MockWebSocket();
+    const tReqTimeout = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      wsRequestTimeoutMs: 20,
+      webSocketFactory: () => wsReqTimeout,
+    });
+    const reqTimeoutPromise = tReqTimeout.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsReqTimeout.emitOpen();
+    expect((await reqTimeoutPromise).error?.reason).toBe("request_timeout");
+
+    // 5. ws.send throws
+    const wsSendErr = new MockWebSocket();
+    wsSendErr.send = () => {
+      throw new Error("broken pipe");
+    };
+    const tSendErr = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => wsSendErr,
+    });
+    const sendErrPromise = tSendErr.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsSendErr.emitOpen();
+    expect((await sendErrPromise).error?.reason).toBe("connection_closed");
+
+    // 6. onError before open -> handshake_failed; after open -> connection_closed
+    const wsErrBefore = new MockWebSocket();
+    const tErrBefore = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => wsErrBefore,
+    });
+    const errBeforePromise = tErrBefore.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsErrBefore.emitError(new Error("ECONNREFUSED"));
+    expect((await errBeforePromise).error?.reason).toBe("handshake_failed");
+
+    const wsErrAfter = new MockWebSocket();
+    const tErrAfter = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => wsErrAfter,
+    });
+    const errAfterPromise = tErrAfter.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsErrAfter.emitOpen();
+    wsErrAfter.emitError(new Error("socket reset"));
+    expect((await errAfterPromise).error?.reason).toBe("connection_closed");
+
+    // 7. Path B HTTP 500 error & API ret=-2 error & onBatch throw
+    const wsHttp500 = new MockWebSocket();
+    const tHttp500 = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => wsHttp500,
+    });
+    const p500 = tHttp500.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsHttp500.emitOpen();
+    wsHttp500.emitMessage({ cmd: 0, seq: 1, http: { statusCode: 500, header: {} }, content: "" });
+    expect((await p500).error?.reason).toBe("http_error");
+
+    const wsApiErr = new MockWebSocket();
+    const tApiErr = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => wsApiErr,
+    });
+    const pApiErr = tApiErr.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsApiErr.emitOpen();
+    wsApiErr.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: -2, errmsg: "internal" }),
+    });
+    expect((await pApiErr).error?.reason).toBe("http_error");
+
+    const wsBatchErr = new MockWebSocket();
+    const tBatchErr = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-err",
+      webSocketFactory: () => wsBatchErr,
+    });
+    const pBatchErr = tBatchErr.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {
+        throw new Error("disk full");
+      },
+      onStaleToken: async () => {},
+    });
+    wsBatchErr.emitOpen();
+    wsBatchErr.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [] }),
+    });
+    expect((await pBatchErr).error?.reason).toBe("connection_closed");
+  });
+
+  it("run() reconnects on stale token and exits cleanly on abort, and createUpdatesTransport selects mode", async () => {
+    expect(createUpdatesTransport({ baseUrl: "https://a.test", accountId: "a" }).name).toBe(
+      "longpolling",
+    );
+    expect(
+      createUpdatesTransport({ baseUrl: "https://a.test", accountId: "a", transportMode: "auto" })
+        .name,
+    ).toBe("adaptive");
+    expect(
+      createUpdatesTransport({
+        baseUrl: "https://a.test",
+        accountId: "a",
+        transportMode: "websocket",
+      }).name,
+    ).toBe("websocket");
+
+    const sockets: MockWebSocket[] = [];
+    const ac = new AbortController();
+    let staleCount = 0;
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-loop",
+      webSocketFactory: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const loopPromise = transport.run(
+      {
+        getCursor: () => "",
+        onBatch: async () => {},
+        onStaleToken: async () => {
+          staleCount += 1;
+        },
+      },
+      ac.signal,
+    );
+
+    await vi.waitFor(() => expect(sockets).toHaveLength(1), { interval: 5 });
+    sockets[0]!.emitOpen();
+    sockets[0]!.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ errcode: -14 }),
+    });
+
+    await vi.waitFor(() => expect(sockets).toHaveLength(2), { interval: 5 });
+    expect(staleCount).toBe(1);
+    ac.abort();
+    await loopPromise;
+  });
+
+  it("covers defaultWebSocketFactory, sleepWithAbort edge cases, errcode -503/-403, and Path A in-flight error coalescing", async () => {
+    // sleepWithAbort edge cases
+    await expect(sleepWithAbort(0)).resolves.toBeUndefined();
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort();
+    await expect(sleepWithAbort(100, alreadyAborted.signal)).rejects.toThrow("aborted");
+
+    // defaultWebSocketFactory with global WebSocket (headers init + fallback + unavailable)
+    const origWs = globalThis.WebSocket;
+    try {
+      const created: Array<{ url: string; arg: unknown; binaryType?: string }> = [];
+      class FakeGlobalWs extends MockWebSocket {
+        binaryType = "blob";
+        constructor(url: string, arg: unknown) {
+          super();
+          created.push({ url, arg });
+        }
+      }
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = FakeGlobalWs;
+      const tGlobal = new WebSocketRelayTransport({
+        baseUrl: "https://ilinkai.weixin.qq.com",
+        accountId: "acc-global",
+        routeTag: "10086",
+        wsConnectTimeoutMs: 15,
+      });
+      const oGlobal = await tGlobal.runSessionOnce({
+        getCursor: () => "",
+        onBatch: async () => {},
+        onStaleToken: async () => {},
+      });
+      expect(oGlobal.error?.reason).toBe("handshake_failed");
+      expect(created[0]?.url).toContain("_cradle_hostname=g10086");
+
+      // Fallback when ctor rejects options object
+      class LegacyGlobalWs extends MockWebSocket {
+        constructor(_url: string, arg?: unknown) {
+          super();
+          if (arg && typeof arg === "object" && !Array.isArray(arg)) {
+            throw new TypeError("options not supported");
+          }
+        }
+      }
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = LegacyGlobalWs;
+      const tLegacy = new WebSocketRelayTransport({
+        baseUrl: "https://ilinkai.weixin.qq.com",
+        accountId: "acc-legacy",
+        routeTag: "10086",
+        wsConnectTimeoutMs: 15,
+      });
+      expect(
+        (
+          await tLegacy.runSessionOnce({
+            getCursor: () => "",
+            onBatch: async () => {},
+            onStaleToken: async () => {},
+          })
+        ).error?.reason,
+      ).toBe("handshake_failed");
+
+      // Missing global WebSocket
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = undefined;
+      const tMissing = new WebSocketRelayTransport({
+        baseUrl: "https://ilinkai.weixin.qq.com",
+        accountId: "acc-missing",
+      });
+      expect(
+        (
+          await tMissing.runSessionOnce({
+            getCursor: () => "",
+            onBatch: async () => {},
+            onStaleToken: async () => {},
+          })
+        ).error?.reason,
+      ).toBe("handshake_failed");
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+    }
+
+    // errcode=-503 triggers server_disabled
+    const ws503 = new MockWebSocket();
+    const t503 = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-503",
+      webSocketFactory: () => ws503,
+    });
+    const p503 = t503.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    ws503.emitOpen();
+    ws503.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ errcode: -503 }),
+    });
+    expect((await p503).error?.reason).toBe("server_disabled");
+
+    // Path A HTTP 400 (non-403, non-5xx) terminates with http_error
+    const ws400 = new MockWebSocket();
+    const t400 = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-400",
+      webSocketFactory: () => ws400,
+    });
+    const p400 = t400.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    ws400.emitOpen();
+    ws400.emitMessage({
+      cmd: 123,
+      seq: 1,
+      scene: "notify",
+      http: { statusCode: 400, header: {} },
+      content: "",
+    });
+    expect((await p400).error?.reason).toBe("http_error");
+
+    // Path A HTTP 500 & errcode=-403 while Path B is in-flight coalesce without closing WS,
+    // and Path B invalid JSON body fails with protocol_error
+    const wsCoalesce = new MockWebSocket();
+    const tCoalesce = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-coalesce",
+      webSocketFactory: () => wsCoalesce,
+    });
+    const pCoalesce = tCoalesce.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsCoalesce.emitOpen();
+    wsCoalesce.emitMessage({
+      cmd: 123,
+      seq: 1,
+      scene: "notify",
+      http: { statusCode: 500, header: {} },
+      content: "",
+    });
+    wsCoalesce.emitMessage({
+      cmd: 123,
+      seq: 2,
+      scene: "notify",
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ errcode: -403 }),
+    });
+    wsCoalesce.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: "{broken-json",
+    });
+    expect((await pCoalesce).error?.reason).toBe("protocol_error");
+
+    // Non-Error onError event, empty onClose event, malformed outer WS frame, and run() backoff loop
+    const wsRaw = new MockWebSocket();
+    const tRaw = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-raw",
+      webSocketFactory: () => wsRaw,
+    });
+    const pRaw = tRaw.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsRaw.emitOpen();
+    wsRaw.emitClose(undefined as unknown as number, undefined as unknown as string);
+    expect((await pRaw).error?.reason).toBe("connection_closed");
+
+    const wsBadFrame = new MockWebSocket();
+    const tBadFrame = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-badframe",
+      webSocketFactory: () => wsBadFrame,
+    });
+    const pBadFrame = tBadFrame.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsBadFrame.emitOpen();
+    for (const fn of (
+      wsBadFrame as unknown as { listeners: Map<string, Array<(e: unknown) => void>> }
+    ).listeners.get("message") ?? []) {
+      fn({ data: "{not-json" });
+    }
+    expect((await pBadFrame).error?.reason).toBe("protocol_error");
+
+    const wsObjErr = new MockWebSocket();
+    const tObjErr = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-objerr",
+      webSocketFactory: () => wsObjErr,
+    });
+    const pObjErr = tObjErr.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    wsObjErr.emitError({ message: "custom err" } as unknown as Error);
+    expect((await pObjErr).error?.reason).toBe("handshake_failed");
+  });
+
+  it("run() resets reconnect backoff after a healthy session and aborts cleanly during reconnect sleep", async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: MockWebSocket[] = [];
+      const ac = new AbortController();
+      const transport = new WebSocketRelayTransport({
+        baseUrl: "https://ilinkai.weixin.qq.com",
+        accountId: "acc-backoff",
+        webSocketFactory: () => {
+          const ws = new MockWebSocket();
+          sockets.push(ws);
+          return ws;
+        },
+      });
+
+      const runPromise = transport.run(
+        {
+          getCursor: () => "",
+          onBatch: async () => {},
+          onStaleToken: async () => {},
+        },
+        ac.signal,
+      );
+
+      // Session 1: healthy response then close -> resets backoff to 1000ms
+      sockets[0]!.emitOpen();
+      sockets[0]!.emitMessage({
+        cmd: 0,
+        seq: 1,
+        http: { statusCode: 200, header: {} },
+        content: JSON.stringify({ ret: 0, msgs: [] }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      sockets[0]!.emitClose(1006, "drop");
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets).toHaveLength(2);
+
+      // Session 2: immediate close -> enters reconnect sleep, aborted mid-sleep
+      sockets[1]!.emitClose(1006, "fail");
+      await Promise.resolve();
+      ac.abort();
+      await runPromise;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles disabled timers (0ms), teardown exceptions, errcode-only API errors, and abort while connecting", async () => {
+    const ws = new MockWebSocket();
+    ws.removeEventListener = () => {
+      throw new Error("remove boom");
+    };
+    ws.close = () => {
+      throw new Error("close boom");
+    };
+    const ac = new AbortController();
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-edge",
+      wsConnectTimeoutMs: 0,
+      wsRequestTimeoutMs: 0,
+      wsIdleKeepaliveMs: 0,
+      webSocketFactory: () => ws,
+    });
+    const pAbort = transport.runSessionOnce(
+      { getCursor: () => "", onBatch: async () => {}, onStaleToken: async () => {} },
+      ac.signal,
+    );
+    ac.abort();
+    expect((await pAbort).aborted).toBe(true);
+
+    // errcode-only API error with timers disabled & binaryType getter-only on global WebSocket
+    const origWs = globalThis.WebSocket;
+    try {
+      const captured: MockWebSocket[] = [];
+      class ReadonlyBinaryWs extends MockWebSocket {
+        constructor() {
+          super();
+          Object.defineProperty(this, "binaryType", {
+            get: () => "blob",
+            set: () => {
+              throw new Error("readonly");
+            },
+          });
+          captured.push(this);
+        }
+      }
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = ReadonlyBinaryWs;
+      const tNoHeaders = new WebSocketRelayTransport({
+        baseUrl: "https://ilinkai.weixin.qq.com",
+        accountId: "acc-no-hdr",
+        wsConnectTimeoutMs: 0,
+        wsRequestTimeoutMs: 0,
+        wsIdleKeepaliveMs: 0,
+      });
+      const pErr = tNoHeaders.runSessionOnce({
+        getCursor: () => "",
+        onBatch: async () => {},
+        onStaleToken: async () => {},
+      });
+      captured[0]!.emitOpen();
+      captured[0]!.emitMessage({
+        cmd: 0,
+        seq: 1,
+        http: { statusCode: 200, header: {} },
+        content: JSON.stringify({ errcode: -99 }),
+      });
+      expect((await pErr).error?.reason).toBe("http_error");
+    } finally {
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+    }
   });
 });

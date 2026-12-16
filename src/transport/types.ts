@@ -67,7 +67,7 @@ export interface UpdatesTransportOptions {
   wsConnectTimeoutMs?: number;
   /** Max time to wait for a Path B sync response before treating link as dead. Default: 30_000. */
   wsRequestTimeoutMs?: number;
-  /** Idle keepalive Path B interval in ms (must be < 180s route TTL and < 300s KV TTL). Default: 120_000. */
+  /** Idle keepalive Path B interval in ms to keep the WebSocket relay session alive. Default: 120_000. */
   wsIdleKeepaliveMs?: number;
   /** Optional custom WebSocket constructor (defaults to globalThis.WebSocket). */
   webSocketFactory?: WebSocketFactory;
@@ -76,7 +76,6 @@ export interface UpdatesTransportOptions {
 }
 
 export type WsFailureReason =
-  | "connect_timeout"
   | "handshake_failed"
   | "server_disabled"
   | "http_error"

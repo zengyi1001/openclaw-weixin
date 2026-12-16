@@ -179,4 +179,72 @@ describe("ws-frame-codec (wxws_http)", () => {
     expect(logged).toContain('"get_updates_buf":"<redacted>"');
     expect(logged).not.toContain("secret-base64-containing-token");
   });
+
+  it("decodes Uint8Array, ArrayBuffer, and DataView frames, handles empty body, and rejects unsupported types", () => {
+    const json = JSON.stringify({
+      cmd: 0,
+      seq: 3,
+      http: { statusCode: 200, header: { "X-Num": 42 } },
+      content: "",
+    });
+    const bytes = new TextEncoder().encode(json);
+    expect(decodeWxwsHttpResponse(bytes).headers["x-num"]).toBe("42");
+    expect(decodeWxwsHttpResponse(bytes.buffer).seq).toBe(3);
+    expect(decodeWxwsHttpResponse(new DataView(bytes.buffer)).statusCode).toBe(200);
+    expect(parseWsGetUpdatesBody("   ")).toEqual({ ret: 0, msgs: [] });
+    expect(() => decodeWxwsHttpResponse(12345)).toThrow(/Unsupported WebSocket frame data type/);
+  });
+
+  it("handles protobuf wire types (fixed64/fixed32/varint) and rejects malformed/overflowing varints", () => {
+    // SyncBuf with unknown fixed64 (field 2, wire 1), fixed32 (field 3, wire 5), then seq=9 (field 1, wire 0)
+    const syncBuf = Buffer.concat([
+      Buffer.from([0x11, 1, 2, 3, 4, 5, 6, 7, 8]),
+      Buffer.from([0x1d, 1, 2, 3, 4]),
+      Buffer.from([0x08, 9]),
+    ]);
+    const wrapped = Buffer.concat([Buffer.from([0x0a, syncBuf.length]), syncBuf]).toString(
+      "base64",
+    );
+    expect(extractCursorSeq(wrapped)).toBe(9n);
+
+    // 10th byte > 0x01 overflows uint64 -> returns undefined
+    const overflowSync = Buffer.from([
+      0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+    ]);
+    const overflowWrapped = Buffer.concat([
+      Buffer.from([0x0a, overflowSync.length]),
+      overflowSync,
+    ]).toString("base64");
+    expect(extractCursorSeq(overflowWrapped)).toBeUndefined();
+    expect(extractCursorSeq("")).toBeUndefined();
+    expect(extractCursorSeq("not!valid!base64")).toBeUndefined();
+
+    // Unsupported wire type (3 = start group), truncated length-delimited field, and unknown-only fields
+    expect(extractCursorSeq(Buffer.from([0x0b]).toString("base64"))).toBeUndefined();
+    expect(extractCursorSeq(Buffer.from([0x0a, 0x05, 0x01]).toString("base64"))).toBeUndefined();
+    expect(extractCursorSeq(Buffer.from([0x18, 0x01]).toString("base64"))).toBeUndefined();
+    expect(selectMonotonicCursor("", "incoming")).toBe("incoming");
+    expect(selectMonotonicCursor("current", undefined)).toBe("current");
+  });
+
+  it("handles optional query on encodeWxwsHttpRequest and omits nullish headers on decode", () => {
+    const encoded = encodeWxwsHttpRequest({
+      seq: 2,
+      method: "GET",
+      path: "/ilink/bot/getupdates",
+      query: "a=1",
+      headers: { Host: "example.com" },
+      body: "",
+    });
+    expect(JSON.parse(encoded).http.query).toBe("a=1");
+
+    const decoded = decodeWxwsHttpResponse(
+      JSON.stringify({
+        http: { header: { "X-Null": null, "X-Str": "ok" } },
+      }),
+    );
+    expect(decoded.headers).toEqual({ "x-str": "ok" });
+    expect(decoded.statusCode).toBe(0);
+    expect(decoded.seq).toBe(0);
+  });
 });

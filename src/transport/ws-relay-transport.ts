@@ -1,9 +1,10 @@
 import { buildBaseInfo, buildRequestHeaders } from "../api/api.js";
 import { STALE_TOKEN_ERRCODE } from "../api/session-guard.js";
 import { loadConfigRouteTag } from "../auth/accounts.js";
+import { appendCradleHostname, cradleHostname } from "../auth/route-tag.js";
 import { logger } from "../util/logger.js";
 import type { Logger } from "../util/logger.js";
-import { redactBody } from "../util/redact.js";
+import { redactBody, redactUrl } from "../util/redact.js";
 
 import { sleepWithAbort, WsTransportError } from "./types.js";
 import type {
@@ -46,12 +47,19 @@ export interface WsSessionOutcome {
   error?: WsTransportError;
 }
 
-export function buildWsUrl(baseUrl: string, wsPath: string): { wsUrl: string; host: string } {
+export function buildWsUrl(
+  baseUrl: string,
+  wsPath: string,
+  routeTag?: string,
+): { wsUrl: string; host: string } {
   const parsed = new URL(baseUrl);
-  const protocol = parsed.protocol === "http:" ? "ws:" : "wss:";
-  const normalizedPath = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
+  parsed.protocol = parsed.protocol === "http:" ? "ws:" : "wss:";
+  parsed.pathname = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
+  parsed.search = "";
+  parsed.hash = "";
+  appendCradleHostname(parsed, routeTag);
   return {
-    wsUrl: `${protocol}//${parsed.host}${normalizedPath}`,
+    wsUrl: parsed.toString(),
     host: parsed.host,
   };
 }
@@ -69,6 +77,7 @@ function defaultWebSocketFactory(
     );
   }
   const hasCustomHeaders = Boolean(options?.headers && Object.keys(options.headers).length > 0);
+  let ws: WebSocketLike | undefined;
   if (hasCustomHeaders) {
     try {
       // Node.js 22+ (undici) supports `{ protocols, headers }` as the second argument.
@@ -76,7 +85,7 @@ function defaultWebSocketFactory(
       if (protocols !== undefined) {
         init.protocols = protocols;
       }
-      return new (WsCtor as unknown as new (
+      ws = new (WsCtor as unknown as new (
         u: string,
         opts: Record<string, unknown>,
       ) => WebSocketLike)(url, init);
@@ -84,9 +93,17 @@ function defaultWebSocketFactory(
       // Fallback for WebSocket implementations that only accept protocols string/string[].
     }
   }
-  return (protocols !== undefined
-    ? new WsCtor(url, protocols)
-    : new WsCtor(url)) as unknown as WebSocketLike;
+  if (!ws) {
+    ws = (protocols !== undefined
+      ? new WsCtor(url, protocols)
+      : new WsCtor(url)) as unknown as WebSocketLike;
+  }
+  try {
+    (ws as unknown as { binaryType?: string }).binaryType = "arraybuffer";
+  } catch {
+    // ignore if custom WebSocket implementation does not expose writable binaryType
+  }
+  return ws;
 }
 
 export class WebSocketRelayTransport implements UpdatesTransport {
@@ -139,13 +156,15 @@ export class WebSocketRelayTransport implements UpdatesTransport {
     const requestTimeoutMs = this.opts.wsRequestTimeoutMs ?? DEFAULT_WS_REQUEST_TIMEOUT_MS;
     const idleKeepaliveMs = this.opts.wsIdleKeepaliveMs ?? DEFAULT_WS_IDLE_KEEPALIVE_MS;
 
-    const { wsUrl, host } = buildWsUrl(this.opts.baseUrl, wsPath);
     const routeTag = this.opts.routeTag ?? loadConfigRouteTag(this.opts.accountId);
+    const { wsUrl, host } = buildWsUrl(this.opts.baseUrl, wsPath, routeTag);
+    const cradle = cradleHostname(routeTag);
+    const innerQuery = cradle ? `_cradle_hostname=${encodeURIComponent(cradle)}` : undefined;
     const handshakeHeaders: Record<string, string> | undefined = routeTag
       ? { SKRouteTag: routeTag }
       : undefined;
     this.state = "CONNECTING";
-    this.aLog.info(`WebSocketRelayTransport: connecting to ${wsUrl}`);
+    this.aLog.info(`WebSocketRelayTransport: connecting to ${redactUrl(wsUrl)}`);
 
     let ws: WebSocketLike;
     try {
@@ -180,11 +199,19 @@ export class WebSocketRelayTransport implements UpdatesTransport {
       let awaitingWireSeq: number | undefined;
       let inFlightSeq: number | undefined;
       let pendingNotifyPull = false;
+      let queuedFrames = 0;
       let consecutiveNoProgressHasMore = 0;
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       let requestTimer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let processingChain = Promise.resolve();
+
+      const clearIdleTimer = () => {
+        if (idleTimer !== undefined) {
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
+        }
+      };
 
       const clearAllTimers = () => {
         if (connectTimer !== undefined) {
@@ -195,10 +222,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
           clearTimeout(requestTimer);
           requestTimer = undefined;
         }
-        if (idleTimer !== undefined) {
-          clearTimeout(idleTimer);
-          idleTimer = undefined;
-        }
+        clearIdleTimer();
       };
 
       const detachWsListeners = () => {
@@ -299,14 +323,18 @@ export class WebSocketRelayTransport implements UpdatesTransport {
 
       const sendPathBRequest = (fromProcessingChain = false) => {
         if (settled) return;
+        clearIdleTimer();
         this.state = "PATH_B_SYNC";
         const seq = this.allocateSeq();
         awaitingWireSeq = seq;
         inFlightSeq = seq;
         pendingNotifyPull = false;
         const headers: Record<string, string> = {
-          ...buildRequestHeaders({ token: this.opts.token }),
-          ...(routeTag ? { SKRouteTag: routeTag } : {}),
+          ...buildRequestHeaders({
+            token: this.opts.token,
+            routeTag,
+            accountId: this.opts.accountId,
+          }),
           Host: host,
           "X-WX-Transport-Mode": "ws",
         };
@@ -318,6 +346,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
           seq,
           method: "POST",
           path: wsGetUpdatesPath,
+          ...(innerQuery ? { query: innerQuery } : {}),
           headers,
           body,
         });
@@ -424,10 +453,16 @@ export class WebSocketRelayTransport implements UpdatesTransport {
           clearRequestTimer();
         }
 
+        // Disarm idle keepalive timer as soon as a valid frame enters processingChain so
+        // it never fires concurrently while a slow Path A onBatch is executing.
+        clearIdleTimer();
+        queuedFrames += 1;
+
         processingChain = processingChain
           .then(async () => {
-            if (settled) return;
             try {
+              if (settled) return;
+              clearIdleTimer();
               if (!decoded.isNotifyPush && inFlightSeq === decoded.seq) {
                 inFlightSeq = undefined;
               }
@@ -469,7 +504,6 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   return;
                 }
                 if (decoded.isNotifyPush) {
-                  callbacks.onHeartbeat?.();
                   if (decoded.statusCode >= 500 || decoded.statusCode === 403) {
                     this.aLog.warn(
                       `WebSocketRelayTransport: transient notify relay HTTP ${decoded.statusCode} (cmd=${decoded.cmd} seq=${decoded.seq}), triggering Path B recovery pull`,
@@ -526,7 +560,9 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                 return;
               }
 
-              if (resp.ret === WS_SERVER_DISABLED_RET) {
+              const isServerDisabled =
+                resp.ret === WS_SERVER_DISABLED_RET || resp.errcode === WS_SERVER_DISABLED_RET;
+              if (isServerDisabled) {
                 this.aLog.warn(`WebSocketRelayTransport: server disabled WS sync relay (-503)`);
                 finish(
                   {
@@ -535,7 +571,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                     aborted: false,
                     error: new WsTransportError(
                       "server_disabled",
-                      "Server disabled WebSocket Sync Relay via hotconfig (-503)",
+                      "Server disabled WebSocket Sync Relay (-503)",
                       WS_SERVER_DISABLED_RET,
                     ),
                   },
@@ -544,8 +580,10 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                 return;
               }
 
-              if (decoded.isNotifyPush && resp.ret === WS_INVALID_RELAY_NONCE_RET) {
-                callbacks.onHeartbeat?.();
+              const isInvalidRelayNonce =
+                resp.ret === WS_INVALID_RELAY_NONCE_RET ||
+                resp.errcode === WS_INVALID_RELAY_NONCE_RET;
+              if (decoded.isNotifyPush && isInvalidRelayNonce) {
                 this.aLog.warn(
                   `WebSocketRelayTransport: stale notify relay nonce (-403) on Path A, triggering Path B recovery pull`,
                 );
@@ -661,7 +699,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   );
                   sendPathBRequest(true);
                 }
-              } else if (inFlightSeq === undefined) {
+              } else if (inFlightSeq === undefined && queuedFrames <= 1) {
                 this.state = "RELAY_WAIT";
                 resetIdleTimer();
               }
@@ -681,6 +719,8 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                 },
                 true,
               );
+            } finally {
+              queuedFrames = Math.max(0, queuedFrames - 1);
             }
           })
           .catch(() => {

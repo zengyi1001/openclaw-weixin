@@ -17,8 +17,8 @@ const weixinAccountSchema = z.object({
   baseUrl: z.string().default(DEFAULT_BASE_URL),
   cdnBaseUrl: z.string().default(CDN_BASE_URL),
   routeTag: z.number().optional(),
-  /** Updates transport mode: longpolling (default), websocket, or auto (WS with LP fallback). */
-  transportMode: z.enum(["longpolling", "websocket", "auto"]).default("longpolling"),
+  /** Updates transport mode override for this account (inherits channel-level transportMode when omitted). */
+  transportMode: z.enum(["longpolling", "websocket", "auto"]).optional(),
   /**
    * Origin of `botrealnameverifycgi`. Include the port when it is not 443,
    * for example `http://10.x.x.x:8088`. The CGI path stays fixed.
@@ -60,6 +60,8 @@ const quoteCacheSchema = z.object({
 
 /** Top-level weixin config schema (token is stored in credentials file, not config). */
 export const WeixinConfigSchema = weixinAccountSchema.extend({
+  /** Updates transport mode: longpolling (default), websocket, or auto (WS with LP fallback). */
+  transportMode: z.enum(["longpolling", "websocket", "auto"]).default("longpolling"),
   accounts: z.record(z.string(), weixinAccountSchema).optional(),
   replyProgressMessages: z.boolean().default(true),
   /** Send and recover user-visible failure notices only when explicitly enabled. */

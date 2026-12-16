@@ -233,24 +233,28 @@ function randomWechatUin(): string {
 }
 
 /** Build headers shared by both GET and POST requests. */
-function buildCommonHeaders(): Record<string, string> {
+function buildCommonHeaders(routeTagOverride?: string, accountId?: string): Record<string, string> {
   const headers: Record<string, string> = {
     "iLink-App-Id": ILINK_APP_ID,
     "iLink-App-ClientVersion": String(ILINK_APP_CLIENT_VERSION),
   };
-  const routeTag = loadConfigRouteTag();
+  const routeTag = routeTagOverride ?? loadConfigRouteTag(accountId);
   if (routeTag) {
     headers.SKRouteTag = routeTag;
   }
   return headers;
 }
 
-function buildHeaders(opts: { token?: string }): Record<string, string> {
+function buildHeaders(opts: {
+  token?: string;
+  routeTag?: string;
+  accountId?: string;
+}): Record<string, string> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     AuthorizationType: "ilink_bot_token",
     "X-WECHAT-UIN": randomWechatUin(),
-    ...buildCommonHeaders(),
+    ...buildCommonHeaders(opts.routeTag, opts.accountId),
   };
   if (opts.token?.trim()) {
     headers.Authorization = `Bearer ${opts.token.trim()}`;
@@ -261,7 +265,11 @@ function buildHeaders(opts: { token?: string }): Record<string, string> {
   return headers;
 }
 
-export function buildRequestHeaders(opts: { token?: string }): Record<string, string> {
+export function buildRequestHeaders(opts: {
+  token?: string;
+  routeTag?: string;
+  accountId?: string;
+}): Record<string, string> {
   return buildHeaders(opts);
 }
 
@@ -406,6 +414,8 @@ export async function apiPostFetch(params: {
   endpoint: string;
   body: string;
   token?: string;
+  accountId?: string;
+  routeTag?: string;
   timeoutMs?: number;
   label: string;
   abortSignal?: AbortSignal;
@@ -413,10 +423,10 @@ export async function apiPostFetch(params: {
 }): Promise<string> {
   const base = ensureTrailingSlash(params.baseUrl);
   const url = new URL(params.endpoint, base);
-  const routeTag = loadConfigRouteTag();
+  const routeTag = params.routeTag ?? loadConfigRouteTag(params.accountId);
   appendCradleHostname(url, routeTag);
   const hdrs = {
-    ...buildHeaders({ token: params.token }),
+    ...buildHeaders({ token: params.token, routeTag, accountId: params.accountId }),
     ...params.extraHeaders,
   };
   logger.debug(`POST ${redactUrl(url.toString())} body=${redactBody(params.body)}`);
@@ -466,6 +476,8 @@ export async function getUpdates(
   params: GetUpdatesReq & {
     baseUrl: string;
     token?: string;
+    accountId?: string;
+    routeTag?: string;
     timeoutMs?: number;
     /**
      * Optional external abort signal from the gateway. When stopping the channel,
@@ -489,6 +501,8 @@ export async function getUpdates(
         base_info: buildBaseInfo(),
       }),
       token: params.token,
+      accountId: params.accountId,
+      routeTag: params.routeTag,
       timeoutMs: timeout,
       label: "getUpdates",
       abortSignal: params.abortSignal,

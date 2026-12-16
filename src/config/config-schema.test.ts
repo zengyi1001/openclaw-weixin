@@ -99,15 +99,19 @@ describe("WeixinConfigSchema", () => {
     expect(result.quoteCache.retentionDays).toBe(30);
   });
 
-  it("accepts accounts map", () => {
+  it("accepts accounts map without shadowing channel-level transportMode", () => {
     const result = WeixinConfigSchema.parse({
+      transportMode: "auto",
       accounts: {
         acc1: { name: "Bot 1", enabled: true },
-        acc2: { name: "Bot 2" },
+        acc2: { name: "Bot 2", transportMode: "websocket" },
       },
     });
+    expect(result.transportMode).toBe("auto");
     expect(result.accounts?.acc1?.name).toBe("Bot 1");
+    expect(result.accounts?.acc1?.transportMode).toBeUndefined();
     expect(result.accounts?.acc2?.name).toBe("Bot 2");
+    expect(result.accounts?.acc2?.transportMode).toBe("websocket");
   });
 
   it("rejects invalid types", () => {

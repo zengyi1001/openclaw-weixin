@@ -36,7 +36,8 @@ vi.mock("../messaging/error-notice.js", () => ({ flushWeixinErrorNotices: mocks.
 vi.mock("../util/logger.js", () => ({
   logger: { ...mocks.log, withAccount: () => mocks.log },
 }));
-import { MessageIdDedupeSet, monitorWeixinProvider, resolveTransportMode } from "./monitor.js";
+import { WeixinConfigSchema } from "../config/config-schema.js";
+import { monitorWeixinProvider, resolveTransportMode } from "./monitor.js";
 
 let stateRoot: string;
 beforeEach(() => {
@@ -278,6 +279,30 @@ describe("monitor connection status", () => {
     expect(setStatus).toHaveBeenCalledWith(expect.objectContaining({ connected: true }));
     expect(setStatus).toHaveBeenLastCalledWith({ accountId: "test-account", connected: false });
   });
+
+  it("handles stale token (-14), server-updated longpolling_timeout_ms, and 3-failure 30s backoff in longpolling", async () => {
+    const controller = new AbortController();
+    mocks.updates
+      .mockResolvedValueOnce({ ret: 0, msgs: [], longpolling_timeout_ms: 45_000 })
+      .mockResolvedValueOnce({ ret: -14, errmsg: "expired" })
+      .mockResolvedValueOnce({ ret: -2, errmsg: "e1" })
+      .mockResolvedValueOnce({ ret: -2, errmsg: "e2" })
+      .mockResolvedValueOnce({ ret: -2, errmsg: "e3" })
+      .mockRejectedValueOnce(new Error("net1"))
+      .mockRejectedValueOnce(new Error("net2"))
+      .mockRejectedValueOnce(new Error("net3"))
+      .mockImplementationOnce(() => {
+        controller.abort();
+        throw new Error("aborted");
+      });
+
+    const { done } = start(controller);
+    // Advance past 2 retries (2s each) + 30s backoff + 2 network retries (2s each) + 30s backoff
+    await vi.advanceTimersByTimeAsync(75_000);
+    await done;
+
+    expect(mocks.updates).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 45_000 }));
+  });
 });
 
 describe("resolveTransportMode", () => {
@@ -310,18 +335,17 @@ describe("resolveTransportMode", () => {
       ),
     ).toBe("longpolling");
   });
-});
 
-describe("MessageIdDedupeSet", () => {
-  it("deduplicates seen ids and evicts oldest entries beyond maxSize", () => {
-    const dedupe = new MessageIdDedupeSet(2);
-    expect(dedupe.hasOrAdd(undefined)).toBe(false);
-    expect(dedupe.hasOrAdd("")).toBe(false);
-    expect(dedupe.hasOrAdd("100")).toBe(false);
-    expect(dedupe.hasOrAdd("100")).toBe(true);
-    expect(dedupe.hasOrAdd(100)).toBe(true);
-    expect(dedupe.hasOrAdd("200")).toBe(false);
-    expect(dedupe.hasOrAdd("300")).toBe(false);
-    expect(dedupe.hasOrAdd("100")).toBe(false);
+  it("inherits channel-level transportMode for accounts parsed through WeixinConfigSchema", () => {
+    const parsed = WeixinConfigSchema.parse({
+      transportMode: "auto",
+      accounts: {
+        acc1: { name: "Inherited Bot" },
+        acc2: { name: "Explicit WS Bot", transportMode: "websocket" },
+      },
+    });
+    const cfg = { channels: { "openclaw-weixin": parsed } } as any;
+    expect(resolveTransportMode(cfg, "acc1")).toBe("auto");
+    expect(resolveTransportMode(cfg, "acc2")).toBe("websocket");
   });
 });

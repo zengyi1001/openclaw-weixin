@@ -306,13 +306,15 @@ export function selectMonotonicCursor(
   const curMeta = extractCursorMeta(currentCursor);
   const incMeta = extractCursorMeta(incomingCursor);
 
-  // Protect a valid protobuf cursor from being overwritten by a corrupt/non-protobuf payload.
-  if (curMeta?.seq !== undefined && incMeta === undefined) {
+  // Protect a valid protobuf cursor from being overwritten by a corrupt/incomplete payload
+  // (including one with valid token bytes but missing or corrupt sync_buf).
+  if (curMeta?.seq !== undefined && incMeta?.seq === undefined) {
     return currentCursor;
   }
 
-  // Token rotation (same account re-logged in with a fresh bot token) starts a new cursor baseline.
-  if (curMeta?.token && incMeta?.token && curMeta.token !== incMeta.token) {
+  // Token rotation (same account re-logged in with a fresh bot token, or legacy cursor without token)
+  // starts a new cursor baseline.
+  if (incMeta?.token && curMeta?.token !== incMeta.token) {
     return incomingCursor;
   }
 

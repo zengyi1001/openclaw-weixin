@@ -41,7 +41,7 @@ const DEFAULT_WS_RETRY_DELAY_MS = 1_500;
  *   (preserving the exact same `get_updates_buf` cursor) when:
  *     1. WS handshake fails `maxHandshakeFailures` times consecutively (e.g. corporate proxy/firewall),
  *     2. WS disconnects abnormally `maxOscillationDisconnects` times within `oscillationWindowMs`, or
- *     3. Server signals hotconfig kill-switch (`-503`).
+ *     3. Server signals transport disabled (`-503`).
  * - After `cooldownMs` in LongPolling, probes WS (half-open); on failure doubles cooldown up to `maxCooldownMs`.
  * - Stale token (`-14`) pauses the session without tripping the WS circuit breaker.
  */

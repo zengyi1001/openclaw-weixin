@@ -107,12 +107,17 @@ describe("getUpdates", () => {
     expect(url).toContain("https://api.example.com/ilink/bot/getupdates");
   });
 
-  it("appends _cradle_hostname from routeTag", async () => {
-    vi.spyOn(accounts, "loadConfigRouteTag").mockReturnValue("10086");
+  it("appends _cradle_hostname from per-account routeTag", async () => {
+    const spy = vi.spyOn(accounts, "loadConfigRouteTag").mockReturnValue("10086");
     mockFetch.mockResolvedValueOnce(mockResponse({ ret: 0 }));
-    await getUpdates({ baseUrl: "https://api.example.com" });
-    const [url] = mockFetch.mock.calls[0] as [string];
+    await getUpdates({ baseUrl: "https://api.example.com", accountId: "bot-acc-1" });
+    expect(spy).toHaveBeenCalledWith("bot-acc-1");
+    const [url, opts] = mockFetch.mock.calls[0] as [
+      string,
+      RequestInit & { headers: Record<string, string> },
+    ];
     expect(new URL(url).searchParams.get("_cradle_hostname")).toBe("g10086");
+    expect(opts.headers.SKRouteTag).toBe("10086");
   });
 
   it("forwards external abortSignal to the underlying fetch", async () => {
