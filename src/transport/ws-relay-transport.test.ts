@@ -95,7 +95,7 @@ describe("WebSocketRelayTransport", () => {
           if (resp.get_updates_buf) {
             cursor = resp.get_updates_buf;
           }
-          if (batches.length === 3) {
+          if (batches.length === 4) {
             controller.abort();
           }
         },
@@ -127,7 +127,7 @@ describe("WebSocketRelayTransport", () => {
     await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2));
     expect(JSON.parse(JSON.parse(mockWs.sent[1]).content).get_updates_buf).toBe("cursor-1");
 
-    // Batch 2: has_more = false -> enters RELAY_WAIT (no extra Path B sent)
+    // Batch 2: has_more = false with messages -> sends Path B ACK with cursor-2 to commit KV read_seq
     mockWs.emitMessage({
       cmd: 0,
       seq: 2,
@@ -140,10 +140,26 @@ describe("WebSocketRelayTransport", () => {
       }),
     });
 
-    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
-    expect(mockWs.sent).toHaveLength(2);
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(3));
+    expect(JSON.parse(JSON.parse(mockWs.sent[2]).content).get_updates_buf).toBe("cursor-2");
 
-    // Batch 3: Server-pushed Path A frame (scene=notify)
+    // Batch 3: empty Path B ACK reply -> enters RELAY_WAIT
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 3,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({
+        ret: 0,
+        msgs: [],
+        get_updates_buf: "cursor-2",
+        has_more: false,
+      }),
+    });
+
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
+    expect(mockWs.sent).toHaveLength(3);
+
+    // Batch 4: Server-pushed Path A frame (scene=notify)
     mockWs.emitMessage({
       cmd: 123,
       seq: 0,
@@ -160,7 +176,7 @@ describe("WebSocketRelayTransport", () => {
     const outcome = await sessionPromise;
     expect(outcome.aborted).toBe(true);
     expect(outcome.connected).toBe(true);
-    expect(batches).toHaveLength(3);
+    expect(batches).toHaveLength(4);
     expect(cursor).toBe("cursor-3");
   });
 
@@ -1060,7 +1076,7 @@ describe("WebSocketRelayTransport", () => {
       cmd: 0,
       seq: 1,
       http: { statusCode: 200, header: {} },
-      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 1 }], get_updates_buf: "c1" }),
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c0" }),
     });
     await vi.waitFor(() => expect(typeof releasePathB).toBe("function"), { interval: 5 });
 
@@ -1634,5 +1650,61 @@ describe("WebSocketRelayTransport", () => {
     } finally {
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
     }
+  });
+
+  it("immediately sends Path B keepalive after slow onBatch exceeds wsIdleKeepaliveMs, preserves ws://, and extracts ErrorEvent.error", async () => {
+    expect(buildWsUrl("ws://127.0.0.1:8080", "/ilink/bot/ws").wsUrl).toBe(
+      "ws://127.0.0.1:8080/ilink/bot/ws",
+    );
+
+    // Slow onBatch exceeding wsIdleKeepaliveMs must trigger immediate keepalive instead of waiting another full window.
+    const mockWs = new MockWebSocket();
+    const ac = new AbortController();
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-slow-ttl",
+      wsIdleKeepaliveMs: 40,
+      webSocketFactory: () => mockWs,
+    });
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => "c0",
+        onBatch: async () => {
+          await new Promise((r) => setTimeout(r, 65));
+        },
+        onStaleToken: async () => {},
+      },
+      ac.signal,
+    );
+    mockWs.emitOpen();
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c0" }),
+    });
+
+    // As soon as the 65ms onBatch finishes (> 40ms wsIdleKeepaliveMs), Path B #2 must be sent immediately.
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2), { interval: 5, timeout: 300 });
+    ac.abort();
+    expect((await sessionPromise).aborted).toBe(true);
+
+    // ErrorEvent with empty string message falls back to ev.error.message.
+    const errWs = new MockWebSocket();
+    const tErr = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-ev-err",
+      webSocketFactory: () => errWs,
+    });
+    const pErr = tErr.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+    errWs.emitError({ message: "", error: new Error("ECONNREFUSED 127.0.0.1") });
+    const errOutcome = await pErr;
+    expect(errOutcome.error?.reason).toBe("handshake_failed");
+    expect(errOutcome.error?.message).toContain("ECONNREFUSED");
   });
 });

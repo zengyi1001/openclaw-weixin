@@ -53,7 +53,7 @@ export function buildWsUrl(
   routeTag?: string,
 ): { wsUrl: string; host: string } {
   const parsed = new URL(baseUrl);
-  parsed.protocol = parsed.protocol === "http:" ? "ws:" : "wss:";
+  parsed.protocol = parsed.protocol === "http:" || parsed.protocol === "ws:" ? "ws:" : "wss:";
   parsed.pathname = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
   parsed.search = "";
   parsed.hash = "";
@@ -201,6 +201,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
       let pendingNotifyPull = false;
       let queuedFrames = 0;
       let consecutiveNoProgressHasMore = 0;
+      let lastRouteRefreshAtMs = Date.now();
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       let requestTimer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -275,18 +276,19 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         }
       };
 
-      const resetIdleTimer = () => {
+      const resetIdleTimer = (delayMs = idleKeepaliveMs) => {
         if (idleTimer !== undefined) {
           clearTimeout(idleTimer);
         }
         if (idleKeepaliveMs <= 0 || settled) return;
+        const effectiveDelayMs = Math.max(0, delayMs);
         idleTimer = setTimeout(() => {
           if (settled || this.state !== "RELAY_WAIT") return;
           this.aLog.debug(
-            `WebSocketRelayTransport: idle ${idleKeepaliveMs}ms, sending Path B keepalive`,
+            `WebSocketRelayTransport: idle ${effectiveDelayMs}ms, sending Path B keepalive`,
           );
           sendPathBRequest();
-        }, idleKeepaliveMs);
+        }, effectiveDelayMs);
       };
 
       const startRequestTimer = () => {
@@ -455,6 +457,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
 
         // Disarm idle keepalive timer as soon as a valid frame enters processingChain so
         // it never fires concurrently while a slow Path A onBatch is executing.
+        const frameReceivedAtMs = Date.now();
         clearIdleTimer();
         queuedFrames += 1;
 
@@ -634,6 +637,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
               }
 
               callbacks.onHeartbeat?.();
+              lastRouteRefreshAtMs = frameReceivedAtMs;
               const cursorBefore = callbacks.getCursor();
               try {
                 await callbacks.onBatch(resp);
@@ -683,16 +687,23 @@ export class WebSocketRelayTransport implements UpdatesTransport {
               // Trigger follow-up Path B when:
               // 1. has_more=true (drain backlog, with no-progress guard),
               // 2. a notify wakeup was coalesced while Path B was in flight, or
-              // 3. NotifyRelay Path A delivered messages (ACK client-persisted cursor to server KV & check for more).
-              const pathADeliveredMsgs = decoded.isNotifyPush && (resp.msgs?.length ?? 0) > 0;
-              if (shouldContinueHasMore || pendingNotifyPull || pathADeliveredMsgs) {
+              // 3. Messages were delivered:
+              //    - Path A: always ACK client-persisted cursor to server KV & check for more;
+              //    - Path B: ACK when cursor advanced so server KV commits immediately instead
+              //      of waiting for idleKeepaliveMs and causing the next Path A to re-deliver.
+              const hasMsgs = (resp.msgs?.length ?? 0) > 0;
+              const needsAckPull =
+                hasMsgs && (decoded.isNotifyPush || cursorAfter !== cursorBefore);
+              if (shouldContinueHasMore || pendingNotifyPull || needsAckPull) {
                 if (inFlightSeq !== undefined) {
                   pendingNotifyPull = true;
                 } else {
                   const reason = shouldContinueHasMore
                     ? "has_more=true"
-                    : pathADeliveredMsgs
-                      ? "notify_relay_ack"
+                    : needsAckPull
+                      ? decoded.isNotifyPush
+                        ? "notify_relay_ack"
+                        : "path_b_ack"
                       : "queued notify wakeup";
                   this.aLog.debug(
                     `WebSocketRelayTransport: ${reason}, sending immediate catch-up Path B`,
@@ -700,8 +711,20 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   sendPathBRequest(true);
                 }
               } else if (inFlightSeq === undefined && queuedFrames <= 1) {
-                this.state = "RELAY_WAIT";
-                resetIdleTimer();
+                if (idleKeepaliveMs > 0) {
+                  const elapsedMs = Date.now() - lastRouteRefreshAtMs;
+                  if (elapsedMs >= idleKeepaliveMs) {
+                    this.aLog.debug(
+                      `WebSocketRelayTransport: route refresh window elapsed during batch processing (${elapsedMs}ms >= ${idleKeepaliveMs}ms), sending immediate Path B keepalive`,
+                    );
+                    sendPathBRequest(true);
+                  } else {
+                    this.state = "RELAY_WAIT";
+                    resetIdleTimer(idleKeepaliveMs - elapsedMs);
+                  }
+                } else {
+                  this.state = "RELAY_WAIT";
+                }
               }
             } catch (err) {
               this.aLog.error(
@@ -731,8 +754,14 @@ export class WebSocketRelayTransport implements UpdatesTransport {
       const onError = (ev: unknown) => {
         if (settled) return;
         const reason = connected ? "connection_closed" : "handshake_failed";
-        const detail =
-          ev instanceof Error ? ev.message : String((ev as { message?: unknown })?.message ?? ev);
+        const rawDetail =
+          ev instanceof Error
+            ? ev.message
+            : (ev as { message?: unknown })?.message ||
+              (ev as { error?: { message?: unknown } })?.error?.message ||
+              (ev as { error?: unknown })?.error ||
+              ev;
+        const detail = redactBody(String(rawDetail));
         this.aLog.error(`WebSocketRelayTransport: error (${reason}): ${detail}`);
         finish(
           {

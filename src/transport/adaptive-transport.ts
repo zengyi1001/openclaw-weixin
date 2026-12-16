@@ -106,6 +106,10 @@ export class AdaptiveTransport implements UpdatesTransport {
       const sessionHealthy = outcome.receivedValidResponse ?? outcome.connected;
 
       if (outcome.error?.reason === "server_disabled") {
+        if (sessionHealthy && !isHalfOpenProbe) {
+          consecutiveHandshakeFailures = 0;
+          currentCooldownMs = this.cfg.initialCooldownMs;
+        }
         tripReason = "server_disabled";
       } else if (!sessionHealthy) {
         consecutiveHandshakeFailures += 1;
