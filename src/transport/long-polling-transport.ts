@@ -60,6 +60,7 @@ export class LongPollingTransport implements UpdatesTransport {
           get_updates_buf: cursor,
           timeoutMs: nextTimeoutMs,
           abortSignal: signal,
+          closeConnection: this.opts.closeLongPollConnection,
         });
         pollCompleted = true;
         if (signal?.aborted) {

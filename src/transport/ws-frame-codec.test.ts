@@ -91,7 +91,7 @@ describe("ws-frame-codec (wxws_http)", () => {
     expect(String(resp.msgs?.[0]?.message_id)).toBe("9007199254740993123");
   });
 
-  it("identifies AE Proxy DirectNotify(cmd=123, statusCode=0) wakeup push frame", () => {
+  it("identifies gateway DirectNotify(cmd=123, statusCode=0) wakeup push frame", () => {
     const raw = JSON.stringify({
       cmd: WXWS_NOTIFY_WAKEUP_CMD,
       seq: 0,

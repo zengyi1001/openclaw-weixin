@@ -2,7 +2,7 @@ import { parseWeixinApiJson } from "../api/api.js";
 import type { GetUpdatesResp } from "../api/types.js";
 
 /**
- * WeChat AE Proxy `wxws_http` subprotocol codec.
+ * WebSocket gateway `wxws_http` subprotocol codec.
  *
  * Wire format for the `wxws_http` WebSocket subprotocol:
  *
@@ -30,7 +30,7 @@ import type { GetUpdatesResp } from "../api/types.js";
  */
 
 export const WXWS_HTTP_SUBPROTOCOL = "wxws_http";
-/** AE Proxy DirectNotify / NotifyRelay cmd for WebSocket getupdates sessions. */
+/** WebSocket gateway DirectNotify / NotifyRelay cmd for getupdates sessions. */
 export const WXWS_NOTIFY_WAKEUP_CMD = 123;
 
 export interface WxwsHttpRequestFrame {

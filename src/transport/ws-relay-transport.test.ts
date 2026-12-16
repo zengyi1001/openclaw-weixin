@@ -249,7 +249,7 @@ describe("WebSocketRelayTransport", () => {
     expect(outcome.aborted).toBe(true);
   });
 
-  it("handles AE Proxy DirectNotify(cmd=123, statusCode=0) wakeup in RELAY_WAIT and coalesces in-flight wakeup", async () => {
+  it("handles gateway DirectNotify(cmd=123, statusCode=0) wakeup in RELAY_WAIT and coalesces in-flight wakeup", async () => {
     const mockWs = new MockWebSocket();
     let capturedHeaders: Record<string, string> | undefined;
     let cursor = "cur-0";
@@ -845,5 +845,97 @@ describe("WebSocketRelayTransport", () => {
     expect(redactBody("auth failed: Bearer secret-bot-token-12345 on upstream")).toBe(
       "auth failed: Bearer <redacted> on upstream",
     );
+  });
+
+  it("recovers from stale notify relay nonce (HTTP 403 and ret=-403) via Path B pull without closing WS", async () => {
+    const sockets: MockWebSocket[] = [];
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://api.example.com",
+      token: "bot-token",
+      accountId: "acc-403",
+      wsIdleKeepaliveMs: 60_000,
+      webSocketFactory: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    let cursor = "c0";
+    const batches: GetUpdatesResp[] = [];
+    const ac = new AbortController();
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => cursor,
+        onBatch: async (resp) => {
+          batches.push(resp);
+          if (resp.get_updates_buf) cursor = resp.get_updates_buf;
+        },
+        onStaleToken: async () => {},
+      },
+      ac.signal,
+    );
+
+    const ws = sockets[0]!;
+    ws.emitOpen();
+    expect(ws.sent).toHaveLength(1);
+    const req1 = JSON.parse(ws.sent[0]!);
+    // Complete initial Path B sync -> enters RELAY_WAIT
+    ws.emitMessage({
+      cmd: 0,
+      seq: req1.seq,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c1" }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws.closed).toBe(false);
+
+    // 1. Path A returns HTTP 403 -> must trigger Path B recovery pull without closing WS
+    ws.emitMessage({
+      cmd: 123,
+      seq: 1,
+      scene: "notify",
+      http: { statusCode: 403, header: {} },
+      content: "",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws.closed).toBe(false);
+    expect(ws.sent).toHaveLength(2);
+    const req2 = JSON.parse(ws.sent[1]!);
+    ws.emitMessage({
+      cmd: 0,
+      seq: req2.seq,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 11 }], get_updates_buf: "c2" }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws.closed).toBe(false);
+
+    // 2. Path A returns HTTP 200 with ret=-403 -> must also trigger Path B recovery pull without closing WS
+    ws.emitMessage({
+      cmd: 123,
+      seq: 2,
+      scene: "notify",
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: -403 }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws.closed).toBe(false);
+    expect(ws.sent).toHaveLength(3);
+    const req3 = JSON.parse(ws.sent[2]!);
+    ws.emitMessage({
+      cmd: 0,
+      seq: req3.seq,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 12 }], get_updates_buf: "c3" }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ws.closed).toBe(false);
+    expect(batches.map((b) => b.get_updates_buf)).toEqual(["c1", "c2", "c3"]);
+
+    ac.abort();
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
+    expect(outcome.receivedValidResponse).toBe(true);
   });
 });

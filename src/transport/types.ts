@@ -57,6 +57,8 @@ export interface UpdatesTransportOptions {
   /** Optional SKRouteTag for dynamic test environment routing (sent on WS handshake + HTTP headers). */
   routeTag?: string;
   longPollTimeoutMs?: number;
+  /** When true, send `Connection: close` on long-poll requests (used during adaptive WS fallback). */
+  closeLongPollConnection?: boolean;
   /** WebSocket upgrade path on the Proxy host. Default: "/ilink/bot/ws". */
   wsPath?: string;
   /** Inner HTTP POST path sent inside WS frames. Default: "/ilink/bot/getupdates". */

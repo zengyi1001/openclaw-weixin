@@ -62,7 +62,10 @@ export class AdaptiveTransport implements UpdatesTransport {
     },
   ) {
     this.wsTransport = deps?.wsTransport ?? new WebSocketRelayTransport(opts);
-    this.lpTransport = deps?.lpTransport ?? new LongPollingTransport(opts);
+    // Close long-poll keep-alive sockets only during adaptive fallback so a subsequent
+    // WebSocket probe never reuses a pooled socket that the gateway marked for long-polling.
+    this.lpTransport =
+      deps?.lpTransport ?? new LongPollingTransport({ ...opts, closeLongPollConnection: true });
     this.aLog = logger.withAccount(opts.accountId);
     this.cfg = {
       maxHandshakeFailures: cfg.maxHandshakeFailures ?? DEFAULT_MAX_HANDSHAKE_FAILURES,

@@ -287,7 +287,11 @@ export async function monitorWeixinProvider(opts: MonitorWeixinOpts): Promise<vo
   });
 
   try {
-    await deliver(journal.pending());
+    const pending = journal.pending();
+    for (const msg of pending) {
+      dedupeSet.add(msg.message_id);
+    }
+    await deliver(pending);
     await transport.run(
       {
         getCursor: () => getUpdatesBuf,

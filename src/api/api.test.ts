@@ -164,11 +164,16 @@ describe("getUpdates", () => {
     expect(result.ret).toBe(0);
   });
 
-  it("sends Connection: close so long-poll sockets are never reused by subsequent WebSocket upgrades", async () => {
+  it("preserves HTTP keep-alive by default and sends Connection: close only when closeConnection is true", async () => {
     mockFetch.mockResolvedValueOnce(mockResponse({ ret: 0, msgs: [] }));
     await getUpdates({ baseUrl: "https://api.example.com", token: "tok" });
-    const [, opts] = mockFetch.mock.calls[0];
-    expect(opts.headers.Connection).toBe("close");
+    const [, defaultOpts] = mockFetch.mock.calls[0];
+    expect(defaultOpts.headers.Connection).toBeUndefined();
+
+    mockFetch.mockResolvedValueOnce(mockResponse({ ret: 0, msgs: [] }));
+    await getUpdates({ baseUrl: "https://api.example.com", token: "tok", closeConnection: true });
+    const [, closeOpts] = mockFetch.mock.calls[1];
+    expect(closeOpts.headers.Connection).toBe("close");
   });
 });
 

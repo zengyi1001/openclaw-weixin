@@ -29,6 +29,7 @@ const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_WS_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_WS_IDLE_KEEPALIVE_MS = 120_000;
 const WS_SERVER_DISABLED_RET = -503;
+const WS_INVALID_RELAY_NONCE_RET = -403;
 const MAX_CONSECUTIVE_NO_PROGRESS_HAS_MORE = 3;
 
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
@@ -430,7 +431,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
               if (!decoded.isNotifyPush && inFlightSeq === decoded.seq) {
                 inFlightSeq = undefined;
               }
-              // AE Proxy DirectNotify(cmd=123, statusCode=0) wakeup frame.
+              // WebSocket gateway DirectNotify(cmd=123, statusCode=0) wakeup frame.
               if (isNotifyWakeupFrame(decoded)) {
                 callbacks.onHeartbeat?.();
                 if (inFlightSeq !== undefined) {
@@ -469,7 +470,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                 }
                 if (decoded.isNotifyPush) {
                   callbacks.onHeartbeat?.();
-                  if (decoded.statusCode >= 500) {
+                  if (decoded.statusCode >= 500 || decoded.statusCode === 403) {
                     this.aLog.warn(
                       `WebSocketRelayTransport: transient notify relay HTTP ${decoded.statusCode} (cmd=${decoded.cmd} seq=${decoded.seq}), triggering Path B recovery pull`,
                     );
@@ -540,6 +541,19 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   },
                   true,
                 );
+                return;
+              }
+
+              if (decoded.isNotifyPush && resp.ret === WS_INVALID_RELAY_NONCE_RET) {
+                callbacks.onHeartbeat?.();
+                this.aLog.warn(
+                  `WebSocketRelayTransport: stale notify relay nonce (-403) on Path A, triggering Path B recovery pull`,
+                );
+                if (inFlightSeq !== undefined) {
+                  pendingNotifyPull = true;
+                } else {
+                  sendPathBRequest(true);
+                }
                 return;
               }
 

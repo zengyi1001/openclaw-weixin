@@ -472,6 +472,11 @@ export async function getUpdates(
      * this aborts the in-flight long-poll immediately so hot reload can restart.
      */
     abortSignal?: AbortSignal;
+    /**
+     * When true, send `Connection: close` so the HTTP/1.1 long-poll socket is not returned
+     * to the shared keep-alive pool (used by adaptive WS fallback before probing WebSocket).
+     */
+    closeConnection?: boolean;
   },
 ): Promise<GetUpdatesResp> {
   const timeout = params.timeoutMs ?? DEFAULT_LONG_POLL_TIMEOUT_MS;
@@ -487,11 +492,7 @@ export async function getUpdates(
       timeoutMs: timeout,
       label: "getUpdates",
       abortSignal: params.abortSignal,
-      // Prevent Node/undici from returning a long-polling socket to the shared HTTP/1.1
-      // keep-alive pool. AE Proxy marks that client_id with `base.long_polling = true`
-      // for the lifetime of the TCP connection, which causes DirectNotify(cmd=123) frames
-      // to be dropped if a subsequent WebSocket upgrade reuses the same pooled socket.
-      extraHeaders: { Connection: "close" },
+      ...(params.closeConnection ? { extraHeaders: { Connection: "close" } } : {}),
     });
     const resp = parseWeixinApiJson<GetUpdatesResp>(rawText);
     return resp;
