@@ -88,11 +88,12 @@ export class LongPollingTransport implements UpdatesTransport {
           }
 
           consecutiveFailures += 1;
+          const safeErrmsg = redactBody(resp.errmsg ?? "");
           errLog(
-            `weixin getUpdates failed: ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg ?? ""} (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})`,
+            `weixin getUpdates failed: ret=${resp.ret} errcode=${resp.errcode} errmsg=${safeErrmsg} (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})`,
           );
           this.aLog.error(
-            `getUpdates failed: ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg} response=${redactBody(JSON.stringify(resp))}`,
+            `getUpdates failed: ret=${resp.ret} errcode=${resp.errcode} errmsg=${safeErrmsg} response=${redactBody(JSON.stringify(resp))}`,
           );
           if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
             errLog(

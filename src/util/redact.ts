@@ -24,21 +24,20 @@ export function redactToken(
   return `${token.slice(0, prefixLen)}…(len=${token.length})`;
 }
 
-/** Field names whose values should be masked in logged JSON bodies. */
-const SENSITIVE_FIELDS =
-  /\b(context_token|bot_token|get_updates_buf|token|authorization|Authorization)\b/;
-
 /**
- * Truncate a JSON body string to `maxLen` chars for safe logging.
- * Redacts known sensitive fields before truncating.
+ * Truncate a JSON/text body string to `maxLen` chars for safe logging.
+ * Redacts known sensitive JSON fields and plain-text Bearer tokens before truncating.
  */
 export function redactBody(body: string | undefined, maxLen = DEFAULT_BODY_MAX_LEN): string {
   if (!body) return "(empty)";
-  // Mask values of known sensitive JSON keys: "key":"value" → "key":"<redacted>"
-  const redacted = body.replace(
-    /"(context_token|bot_token|bot_spam_ticket|get_updates_buf|token|authorization|Authorization)"\s*:\s*"[^"]*"/g,
-    '"$1":"<redacted>"',
-  );
+  // 1. Mask values of known sensitive JSON keys: "key":"value" -> "key":"<redacted>"
+  // 2. Mask plain-text Authorization headers / error messages carrying "Bearer <secret>"
+  const redacted = body
+    .replace(
+      /"(context_token|bot_token|bot_spam_ticket|get_updates_buf|token|authorization|Authorization)"\s*:\s*"[^"]*"/g,
+      '"$1":"<redacted>"',
+    )
+    .replace(/\bBearer\s+\S+/gi, "Bearer <redacted>");
   if (redacted.length <= maxLen) return redacted;
   return `${redacted.slice(0, maxLen)}…(truncated, totalLen=${redacted.length})`;
 }

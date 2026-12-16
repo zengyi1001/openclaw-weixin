@@ -284,6 +284,45 @@ describe("AdaptiveTransport", () => {
     ]);
   });
 
+  it("skips LongPolling fallback if onTransportSwitch synchronously aborts the external signal", async () => {
+    const controller = new AbortController();
+    const fakeWs = {
+      name: "websocket" as const,
+      runSessionOnce: vi.fn(
+        async (): Promise<WsSessionOutcome> => ({
+          connected: true,
+          receivedValidResponse: false,
+          staleToken: false,
+          aborted: false,
+          error: new WsTransportError("server_disabled", "disabled"),
+        }),
+      ),
+    } as unknown as WebSocketRelayTransport;
+
+    const lpRun = vi.fn(async () => {});
+    const fakeLp = { name: "longpolling" as const, run: lpRun } as unknown as LongPollingTransport;
+
+    const adaptive = new AdaptiveTransport(
+      { baseUrl: "https://example.com", accountId: "acc-1" },
+      { initialCooldownMs: 60_000, wsRetryDelayMs: 1 },
+      { wsTransport: fakeWs, lpTransport: fakeLp },
+    );
+
+    await adaptive.run(
+      {
+        getCursor: () => "cur",
+        onBatch: async () => {},
+        onStaleToken: async () => {},
+        onTransportSwitch: (next) => {
+          if (next === "longpolling") controller.abort();
+        },
+      },
+      controller.signal,
+    );
+
+    expect(lpRun).not.toHaveBeenCalled();
+  });
+
   it("LongPollingTransport returns cleanly when aborted inside catch retry sleep", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
     const controller = new AbortController();

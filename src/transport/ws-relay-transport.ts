@@ -3,6 +3,7 @@ import { STALE_TOKEN_ERRCODE } from "../api/session-guard.js";
 import { loadConfigRouteTag } from "../auth/accounts.js";
 import { logger } from "../util/logger.js";
 import type { Logger } from "../util/logger.js";
+import { redactBody } from "../util/redact.js";
 
 import { sleepWithAbort, WsTransportError } from "./types.js";
 import type {
@@ -28,6 +29,7 @@ const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_WS_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_WS_IDLE_KEEPALIVE_MS = 120_000;
 const WS_SERVER_DISABLED_RET = -503;
+const MAX_CONSECUTIVE_NO_PROGRESS_HAS_MORE = 3;
 
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
@@ -36,7 +38,7 @@ export type WsRelayState = "IDLE" | "CONNECTING" | "PATH_B_SYNC" | "RELAY_WAIT";
 
 export interface WsSessionOutcome {
   connected: boolean;
-  /** True only after at least one valid business HTTP 200 response was received on this session. */
+  /** True only after at least one matched Path B HTTP 200 response completed onBatch cleanly. */
   receivedValidResponse?: boolean;
   staleToken: boolean;
   aborted: boolean;
@@ -114,7 +116,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
   /**
    * Run a single WebSocket lifecycle: connect -> Path B initial sync -> Relay Wait loop.
    * Resolves with a structured outcome when the connection terminates or is aborted,
-   * after draining any already-started batch processing.
+   * strictly after draining any already-started batch processing.
    */
   async runSessionOnce(
     callbacks: UpdatesTransportCallbacks,
@@ -177,11 +179,11 @@ export class WebSocketRelayTransport implements UpdatesTransport {
       let awaitingWireSeq: number | undefined;
       let inFlightSeq: number | undefined;
       let pendingNotifyPull = false;
+      let consecutiveNoProgressHasMore = 0;
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       let requestTimer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let processingChain = Promise.resolve();
-      let insideProcessingChain = false;
 
       const clearAllTimers = () => {
         if (connectTimer !== undefined) {
@@ -209,7 +211,11 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         }
       };
 
-      const finish = (outcome: WsSessionOutcome) => {
+      // `fromProcessingChain` MUST be true ONLY when called directly from inside the
+      // current processingChain task (to avoid self-deadlock). All external triggers
+      // (abort, close, error, timers) pass false so runSessionOnce strictly awaits any
+      // in-flight callbacks.onBatch() completion before returning.
+      const finish = (outcome: WsSessionOutcome, fromProcessingChain = false) => {
         if (settled) return;
         settled = true;
         clearAllTimers();
@@ -230,17 +236,16 @@ export class WebSocketRelayTransport implements UpdatesTransport {
             );
           }
         }
-        const finalOutcome: WsSessionOutcome = {
+        const buildFinalOutcome = (): WsSessionOutcome => ({
           ...outcome,
           receivedValidResponse: outcome.receivedValidResponse ?? receivedValidResponse,
-        };
-        if (insideProcessingChain) {
-          resolve(finalOutcome);
+        });
+        if (fromProcessingChain) {
+          resolve(buildFinalOutcome());
         } else {
-          // Drain any already-started onBatch work before returning to caller/scheduler.
           void processingChain.then(
-            () => resolve(finalOutcome),
-            () => resolve(finalOutcome),
+            () => resolve(buildFinalOutcome()),
+            () => resolve(buildFinalOutcome()),
           );
         }
       };
@@ -269,15 +274,18 @@ export class WebSocketRelayTransport implements UpdatesTransport {
           this.aLog.error(
             `WebSocketRelayTransport: Path B request timeout after ${requestTimeoutMs}ms`,
           );
-          finish({
-            connected,
-            staleToken: false,
-            aborted: false,
-            error: new WsTransportError(
-              "request_timeout",
-              `WebSocket Path B response timeout after ${requestTimeoutMs}ms`,
-            ),
-          });
+          finish(
+            {
+              connected,
+              staleToken: false,
+              aborted: false,
+              error: new WsTransportError(
+                "request_timeout",
+                `WebSocket Path B response timeout after ${requestTimeoutMs}ms`,
+              ),
+            },
+            false,
+          );
         }, requestTimeoutMs);
       };
 
@@ -288,7 +296,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         }
       };
 
-      const sendPathBRequest = () => {
+      const sendPathBRequest = (fromProcessingChain = false) => {
         if (settled) return;
         this.state = "PATH_B_SYNC";
         const seq = this.allocateSeq();
@@ -318,21 +326,24 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         } catch (err) {
           awaitingWireSeq = undefined;
           inFlightSeq = undefined;
-          finish({
-            connected,
-            staleToken: false,
-            aborted: false,
-            error: new WsTransportError(
-              "connection_closed",
-              `WebSocket send failed: ${String(err)}`,
-            ),
-          });
+          finish(
+            {
+              connected,
+              staleToken: false,
+              aborted: false,
+              error: new WsTransportError(
+                "connection_closed",
+                `WebSocket send failed: ${String(err)}`,
+              ),
+            },
+            fromProcessingChain,
+          );
         }
       };
 
       const onAbort = () => {
         this.aLog.info(`WebSocketRelayTransport: aborted by external signal`);
-        finish({ connected, staleToken: false, aborted: true });
+        finish({ connected, staleToken: false, aborted: true }, false);
       };
       signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -340,15 +351,18 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         connectTimer = setTimeout(() => {
           if (settled || connected) return;
           this.aLog.error(`WebSocketRelayTransport: handshake timeout after ${connectTimeoutMs}ms`);
-          finish({
-            connected: false,
-            staleToken: false,
-            aborted: false,
-            error: new WsTransportError(
-              "handshake_failed",
-              `WebSocket handshake timeout after ${connectTimeoutMs}ms`,
-            ),
-          });
+          finish(
+            {
+              connected: false,
+              staleToken: false,
+              aborted: false,
+              error: new WsTransportError(
+                "handshake_failed",
+                `WebSocket handshake timeout after ${connectTimeoutMs}ms`,
+              ),
+            },
+            false,
+          );
         }, connectTimeoutMs);
       }
 
@@ -360,7 +374,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         }
         connected = true;
         this.aLog.info(`WebSocketRelayTransport: connected, starting initial Path B sync`);
-        sendPathBRequest();
+        sendPathBRequest(false);
       };
 
       const onMessage = (ev: { data: unknown }) => {
@@ -373,12 +387,15 @@ export class WebSocketRelayTransport implements UpdatesTransport {
           decoded = decodeWxwsHttpResponse(ev.data);
         } catch (err) {
           clearRequestTimer();
-          finish({
-            connected,
-            staleToken: false,
-            aborted: false,
-            error: new WsTransportError("protocol_error", String(err)),
-          });
+          finish(
+            {
+              connected,
+              staleToken: false,
+              aborted: false,
+              error: new WsTransportError("protocol_error", String(err)),
+            },
+            false,
+          );
           return;
         }
 
@@ -409,7 +426,6 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         processingChain = processingChain
           .then(async () => {
             if (settled) return;
-            insideProcessingChain = true;
             try {
               if (!decoded.isNotifyPush && inFlightSeq === decoded.seq) {
                 inFlightSeq = undefined;
@@ -426,7 +442,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   this.aLog.debug(
                     `WebSocketRelayTransport: notify wakeup cmd=${decoded.cmd} received in RELAY_WAIT, sending immediate Path B pull`,
                   );
-                  sendPathBRequest();
+                  sendPathBRequest(true);
                 }
                 return;
               }
@@ -436,12 +452,19 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   this.aLog.warn(
                     `WebSocketRelayTransport: server returned HTTP 503 (notify=${decoded.isNotifyPush} cmd=${decoded.cmd} seq=${decoded.seq})`,
                   );
-                  finish({
-                    connected,
-                    staleToken: false,
-                    aborted: false,
-                    error: new WsTransportError("server_disabled", `WebSocket inner HTTP 503`, 503),
-                  });
+                  finish(
+                    {
+                      connected,
+                      staleToken: false,
+                      aborted: false,
+                      error: new WsTransportError(
+                        "server_disabled",
+                        `WebSocket inner HTTP 503`,
+                        503,
+                      ),
+                    },
+                    true,
+                  );
                   return;
                 }
                 if (decoded.isNotifyPush) {
@@ -453,21 +476,24 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                     if (inFlightSeq !== undefined) {
                       pendingNotifyPull = true;
                     } else {
-                      sendPathBRequest();
+                      sendPathBRequest(true);
                     }
                     return;
                   }
                 }
-                finish({
-                  connected,
-                  staleToken: false,
-                  aborted: false,
-                  error: new WsTransportError(
-                    "http_error",
-                    `WebSocket inner HTTP error status=${decoded.statusCode}`,
-                    decoded.statusCode,
-                  ),
-                });
+                finish(
+                  {
+                    connected,
+                    staleToken: false,
+                    aborted: false,
+                    error: new WsTransportError(
+                      "http_error",
+                      `WebSocket inner HTTP error status=${decoded.statusCode}`,
+                      decoded.statusCode,
+                    ),
+                  },
+                  true,
+                );
                 return;
               }
 
@@ -475,15 +501,18 @@ export class WebSocketRelayTransport implements UpdatesTransport {
               try {
                 resp = parseWsGetUpdatesBody(decoded.body);
               } catch (err) {
-                finish({
-                  connected,
-                  staleToken: false,
-                  aborted: false,
-                  error: new WsTransportError(
-                    "protocol_error",
-                    `Invalid GetUpdatesResp JSON: ${String(err)}`,
-                  ),
-                });
+                finish(
+                  {
+                    connected,
+                    staleToken: false,
+                    aborted: false,
+                    error: new WsTransportError(
+                      "protocol_error",
+                      `Invalid GetUpdatesResp JSON: ${String(err)}`,
+                    ),
+                  },
+                  true,
+                );
                 return;
               }
 
@@ -492,22 +521,25 @@ export class WebSocketRelayTransport implements UpdatesTransport {
               if (isStaleToken) {
                 staleToken = true;
                 this.aLog.error(`WebSocketRelayTransport: received stale token (-14), closing WS`);
-                finish({ connected, staleToken: true, aborted: false });
+                finish({ connected, staleToken: true, aborted: false }, true);
                 return;
               }
 
               if (resp.ret === WS_SERVER_DISABLED_RET) {
                 this.aLog.warn(`WebSocketRelayTransport: server disabled WS sync relay (-503)`);
-                finish({
-                  connected,
-                  staleToken: false,
-                  aborted: false,
-                  error: new WsTransportError(
-                    "server_disabled",
-                    "Server disabled WebSocket Sync Relay via hotconfig (-503)",
-                    WS_SERVER_DISABLED_RET,
-                  ),
-                });
+                finish(
+                  {
+                    connected,
+                    staleToken: false,
+                    aborted: false,
+                    error: new WsTransportError(
+                      "server_disabled",
+                      "Server disabled WebSocket Sync Relay via hotconfig (-503)",
+                      WS_SERVER_DISABLED_RET,
+                    ),
+                  },
+                  true,
+                );
                 return;
               }
 
@@ -515,46 +547,97 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                 (resp.ret !== undefined && resp.ret !== 0) ||
                 (resp.errcode !== undefined && resp.errcode !== 0);
               if (isApiError) {
-                finish({
-                  connected,
-                  staleToken: false,
-                  aborted: false,
-                  error: new WsTransportError(
-                    "http_error",
-                    `WebSocket getUpdates API error ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg ?? ""}`,
-                    resp.ret ?? resp.errcode,
-                  ),
-                });
+                finish(
+                  {
+                    connected,
+                    staleToken: false,
+                    aborted: false,
+                    error: new WsTransportError(
+                      "http_error",
+                      `WebSocket getUpdates API error ret=${resp.ret} errcode=${resp.errcode} errmsg=${redactBody(resp.errmsg ?? "")}`,
+                      resp.ret ?? resp.errcode,
+                    ),
+                  },
+                  true,
+                );
                 return;
               }
 
-              receivedValidResponse = true;
+              // Safety gate against LP->WS switch gaps and Path A/B reordering:
+              // If a Path A notify relay push arrives BEFORE initial Path B catch-up completes
+              // or while another Path B request is still in flight, treat it strictly as a wakeup
+              // so contiguous Path B catch-up finishes before advancing the persistent cursor.
+              if (
+                decoded.isNotifyPush &&
+                (!receivedValidResponse ||
+                  inFlightSeq !== undefined ||
+                  awaitingWireSeq !== undefined)
+              ) {
+                callbacks.onHeartbeat?.();
+                pendingNotifyPull = true;
+                this.aLog.debug(
+                  `WebSocketRelayTransport: deferring early/concurrent Path A push (receivedValidResponse=${receivedValidResponse}, inFlight=${String(inFlightSeq)}) to Path B catch-up`,
+                );
+                return;
+              }
+
               callbacks.onHeartbeat?.();
+              const cursorBefore = callbacks.getCursor();
               try {
                 await callbacks.onBatch(resp);
               } catch (err) {
                 this.aLog.error(`WebSocketRelayTransport: onBatch handler error: ${String(err)}`);
-                finish({
-                  connected,
-                  staleToken: false,
-                  aborted: false,
-                  error: new WsTransportError("connection_closed", `onBatch error: ${String(err)}`),
-                });
+                finish(
+                  {
+                    connected,
+                    staleToken: false,
+                    aborted: false,
+                    error: new WsTransportError(
+                      "connection_closed",
+                      `onBatch error: ${String(err)}`,
+                    ),
+                  },
+                  true,
+                );
                 return;
+              }
+              const cursorAfter = callbacks.getCursor();
+
+              // Only mark session healthy after a matched Path B response completed onBatch cleanly.
+              if (!decoded.isNotifyPush) {
+                receivedValidResponse = true;
               }
 
               if (settled || signal?.aborted) return;
 
+              // Guard against infinite has_more tight loops if cursor makes no progress.
+              let shouldContinueHasMore = Boolean(resp.has_more);
+              if (shouldContinueHasMore) {
+                if (cursorAfter === cursorBefore) {
+                  consecutiveNoProgressHasMore += 1;
+                  if (consecutiveNoProgressHasMore >= MAX_CONSECUTIVE_NO_PROGRESS_HAS_MORE) {
+                    this.aLog.warn(
+                      `WebSocketRelayTransport: stopping has_more loop after ${consecutiveNoProgressHasMore} consecutive no-progress pages`,
+                    );
+                    shouldContinueHasMore = false;
+                  }
+                } else {
+                  consecutiveNoProgressHasMore = 0;
+                }
+              } else {
+                consecutiveNoProgressHasMore = 0;
+              }
+
               // Trigger follow-up Path B when:
-              // 1. has_more=true (drain backlog),
+              // 1. has_more=true (drain backlog, with no-progress guard),
               // 2. a notify wakeup was coalesced while Path B was in flight, or
               // 3. NotifyRelay Path A delivered messages (ACK client-persisted cursor to server KV & check for more).
               const pathADeliveredMsgs = decoded.isNotifyPush && (resp.msgs?.length ?? 0) > 0;
-              if (resp.has_more || pendingNotifyPull || pathADeliveredMsgs) {
+              if (shouldContinueHasMore || pendingNotifyPull || pathADeliveredMsgs) {
                 if (inFlightSeq !== undefined) {
                   pendingNotifyPull = true;
                 } else {
-                  const reason = resp.has_more
+                  const reason = shouldContinueHasMore
                     ? "has_more=true"
                     : pathADeliveredMsgs
                       ? "notify_relay_ack"
@@ -562,7 +645,7 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   this.aLog.debug(
                     `WebSocketRelayTransport: ${reason}, sending immediate catch-up Path B`,
                   );
-                  sendPathBRequest();
+                  sendPathBRequest(true);
                 }
               } else if (inFlightSeq === undefined) {
                 this.state = "RELAY_WAIT";
@@ -572,17 +655,18 @@ export class WebSocketRelayTransport implements UpdatesTransport {
               this.aLog.error(
                 `WebSocketRelayTransport: unexpected message handler error: ${String(err)}`,
               );
-              finish({
-                connected,
-                staleToken: false,
-                aborted: false,
-                error: new WsTransportError(
-                  "protocol_error",
-                  `Unexpected handler error: ${String(err)}`,
-                ),
-              });
-            } finally {
-              insideProcessingChain = false;
+              finish(
+                {
+                  connected,
+                  staleToken: false,
+                  aborted: false,
+                  error: new WsTransportError(
+                    "protocol_error",
+                    `Unexpected handler error: ${String(err)}`,
+                  ),
+                },
+                true,
+              );
             }
           })
           .catch(() => {
@@ -596,12 +680,15 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         const detail =
           ev instanceof Error ? ev.message : String((ev as { message?: unknown })?.message ?? ev);
         this.aLog.error(`WebSocketRelayTransport: error (${reason}): ${detail}`);
-        finish({
-          connected,
-          staleToken,
-          aborted: Boolean(signal?.aborted),
-          error: new WsTransportError(reason, `WebSocket error: ${detail}`),
-        });
+        finish(
+          {
+            connected,
+            staleToken,
+            aborted: Boolean(signal?.aborted),
+            error: new WsTransportError(reason, `WebSocket error: ${detail}`),
+          },
+          false,
+        );
       };
 
       const onClose = (ev: { code?: number; reason?: string }) => {
@@ -610,16 +697,19 @@ export class WebSocketRelayTransport implements UpdatesTransport {
         this.aLog.info(
           `WebSocketRelayTransport: closed code=${ev.code ?? 0} reason=${ev.reason ?? ""}`,
         );
-        finish({
-          connected,
-          staleToken,
-          aborted: Boolean(signal?.aborted),
-          error: new WsTransportError(
-            reason,
-            `WebSocket closed code=${ev.code ?? 0} reason=${ev.reason ?? ""}`,
-            ev.code,
-          ),
-        });
+        finish(
+          {
+            connected,
+            staleToken,
+            aborted: Boolean(signal?.aborted),
+            error: new WsTransportError(
+              reason,
+              `WebSocket closed code=${ev.code ?? 0} reason=${ev.reason ?? ""}`,
+              ev.code,
+            ),
+          },
+          false,
+        );
       };
 
       ws.addEventListener("open", onOpen);

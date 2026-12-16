@@ -118,6 +118,10 @@ export function decodeWxwsHttpResponse(rawFrame: unknown): DecodedWxwsHttpRespon
   const cmd = typeof parsed.cmd === "number" ? parsed.cmd : 0;
   const seq = typeof parsed.seq === "number" ? parsed.seq : 0;
 
+  // Business NotifyRelay pushes MUST carry scene === "notify".
+  // Only legacy DirectNotify wakeup frames (statusCode === 0, cmd === 123, seq === 0) may omit scene.
+  const isLegacyWakeup = seq === 0 && statusCode === 0 && cmd === WXWS_NOTIFY_WAKEUP_CMD;
+
   return {
     cmd,
     seq,
@@ -125,7 +129,7 @@ export function decodeWxwsHttpResponse(rawFrame: unknown): DecodedWxwsHttpRespon
     headers,
     body,
     scene,
-    isNotifyPush: scene === "notify" || seq === 0,
+    isNotifyPush: scene === "notify" || isLegacyWakeup,
   };
 }
 
@@ -148,18 +152,29 @@ export function parseWsGetUpdatesBody(body: string): GetUpdatesResp {
 }
 
 // ---------------------------------------------------------------------------
-// Monotonic cursor sequence extraction (protobuf wire decoder for GetUpdatesBuf)
+// Monotonic cursor sequence & token extraction (strict protobuf wire decoder)
 //
 // GetUpdatesBuf { optional bytes sync_buf = 1; optional string token = 2; }
 // SyncBuf       { optional uint64 seq = 1; ... }
 // ---------------------------------------------------------------------------
 
-function readVarint(buf: Uint8Array, offset: number): { value: bigint; next: number } | undefined {
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function readVarint64(
+  buf: Uint8Array,
+  offset: number,
+): { value: bigint; next: number } | undefined {
   let result = 0n;
   let shift = 0n;
   let i = offset;
-  while (i < buf.length && shift < 64n) {
+  let bytesRead = 0;
+  while (i < buf.length && bytesRead < 10) {
     const byte = buf[i++]!;
+    bytesRead += 1;
+    // 10th byte of a valid uint64 varint can only carry bit 63 (0x00 or 0x01) with continuation bit 0.
+    if (bytesRead === 10 && byte > 0x01) {
+      return undefined;
+    }
     result |= BigInt(byte & 0x7f) << shift;
     if ((byte & 0x80) === 0) {
       return { value: result, next: i };
@@ -171,16 +186,15 @@ function readVarint(buf: Uint8Array, offset: number): { value: bigint; next: num
 
 function skipWireValue(buf: Uint8Array, wireType: number, offset: number): number | undefined {
   if (wireType === 0) {
-    return readVarint(buf, offset)?.next;
+    return readVarint64(buf, offset)?.next;
   }
   if (wireType === 1) {
     return offset + 8 <= buf.length ? offset + 8 : undefined;
   }
   if (wireType === 2) {
-    const len = readVarint(buf, offset);
-    if (!len) return undefined;
-    const end = len.next + Number(len.value);
-    return end <= buf.length ? end : undefined;
+    const len = readVarint64(buf, offset);
+    if (!len || len.value > BigInt(buf.length - len.next)) return undefined;
+    return len.next + Number(len.value);
   }
   if (wireType === 5) {
     return offset + 4 <= buf.length ? offset + 4 : undefined;
@@ -188,42 +202,83 @@ function skipWireValue(buf: Uint8Array, wireType: number, offset: number): numbe
   return undefined;
 }
 
-function extractFieldBytes(buf: Uint8Array, targetField: number): Uint8Array | undefined {
+// Per protobuf wire spec, repeated occurrences of singular fields take the LAST value,
+// and the entire buffer must parse cleanly to the end.
+function extractLastFieldBytes(buf: Uint8Array, targetField: number): Uint8Array | undefined {
   let offset = 0;
+  let found: Uint8Array | undefined;
   while (offset < buf.length) {
-    const tag = readVarint(buf, offset);
-    if (!tag) return undefined;
+    const tag = readVarint64(buf, offset);
+    if (!tag || tag.value === 0n) return undefined;
     const fieldNumber = Number(tag.value >> 3n);
     const wireType = Number(tag.value & 7n);
     if (fieldNumber === targetField && wireType === 2) {
-      const len = readVarint(buf, tag.next);
-      if (!len) return undefined;
+      const len = readVarint64(buf, tag.next);
+      if (!len || len.value > BigInt(buf.length - len.next)) return undefined;
       const end = len.next + Number(len.value);
-      if (end > buf.length) return undefined;
-      return buf.subarray(len.next, end);
+      found = buf.subarray(len.next, end);
+      offset = end;
+      continue;
     }
     const next = skipWireValue(buf, wireType, tag.next);
     if (next === undefined) return undefined;
     offset = next;
   }
-  return undefined;
+  return found;
 }
 
-function extractFieldVarint(buf: Uint8Array, targetField: number): bigint | undefined {
+function extractLastFieldVarint(buf: Uint8Array, targetField: number): bigint | undefined {
   let offset = 0;
+  let found: bigint | undefined;
   while (offset < buf.length) {
-    const tag = readVarint(buf, offset);
-    if (!tag) return undefined;
+    const tag = readVarint64(buf, offset);
+    if (!tag || tag.value === 0n) return undefined;
     const fieldNumber = Number(tag.value >> 3n);
     const wireType = Number(tag.value & 7n);
     if (fieldNumber === targetField && wireType === 0) {
-      return readVarint(buf, tag.next)?.value;
+      const val = readVarint64(buf, tag.next);
+      if (!val) return undefined;
+      found = val.value;
+      offset = val.next;
+      continue;
     }
     const next = skipWireValue(buf, wireType, tag.next);
     if (next === undefined) return undefined;
     offset = next;
   }
-  return undefined;
+  return found;
+}
+
+export interface CursorMeta {
+  seq?: bigint;
+  token?: string;
+}
+
+/**
+ * Decode `SyncBuf.seq` and `GetUpdatesBuf.token` from a base64 `get_updates_buf` cursor.
+ * Returns `undefined` when the string is empty, not valid base64, or not valid protobuf.
+ */
+export function extractCursorMeta(getUpdatesBuf: string | undefined): CursorMeta | undefined {
+  if (!getUpdatesBuf || !STRICT_BASE64_RE.test(getUpdatesBuf)) return undefined;
+  const raw = Buffer.from(getUpdatesBuf, "base64");
+  if (raw.length === 0) return undefined;
+
+  const syncBufBytes = extractLastFieldBytes(raw, 1);
+  const tokenBytes = extractLastFieldBytes(raw, 2);
+  if (syncBufBytes === undefined && tokenBytes === undefined) {
+    return undefined;
+  }
+
+  let seq: bigint | undefined;
+  if (syncBufBytes && syncBufBytes.length > 0) {
+    seq = extractLastFieldVarint(syncBufBytes, 1);
+  }
+  const token =
+    tokenBytes && tokenBytes.length > 0 ? Buffer.from(tokenBytes).toString("utf-8") : undefined;
+  if (seq === undefined && token === undefined) {
+    return undefined;
+  }
+  return { seq, token };
 }
 
 /**
@@ -231,17 +286,15 @@ function extractFieldVarint(buf: Uint8Array, targetField: number): bigint | unde
  * Returns `undefined` for empty, opaque, or non-protobuf cursors.
  */
 export function extractCursorSeq(getUpdatesBuf: string | undefined): bigint | undefined {
-  if (!getUpdatesBuf) return undefined;
-  const raw = Buffer.from(getUpdatesBuf, "base64");
-  if (raw.length === 0) return undefined;
-  const syncBufBytes = extractFieldBytes(raw, 1);
-  if (!syncBufBytes || syncBufBytes.length === 0) return undefined;
-  return extractFieldVarint(syncBufBytes, 1);
+  return extractCursorMeta(getUpdatesBuf)?.seq;
 }
 
 /**
  * Select the monotonic cursor between `currentCursor` and `incomingCursor`.
- * Prevents out-of-order Path A / Path B responses from regressing a newer cursor backwards.
+ * - Prevents out-of-order Path A / Path B responses from regressing a newer cursor backwards
+ *   within the same credential generation.
+ * - Allows cursor reset when the embedded credential token rotates (e.g. same-account re-login).
+ * - Never lets a malformed/unparseable incoming cursor overwrite a valid protobuf cursor.
  */
 export function selectMonotonicCursor(
   currentCursor: string,
@@ -249,9 +302,21 @@ export function selectMonotonicCursor(
 ): string {
   if (!incomingCursor) return currentCursor;
   if (!currentCursor) return incomingCursor;
-  const curSeq = extractCursorSeq(currentCursor);
-  const incSeq = extractCursorSeq(incomingCursor);
-  if (curSeq !== undefined && incSeq !== undefined && incSeq < curSeq) {
+
+  const curMeta = extractCursorMeta(currentCursor);
+  const incMeta = extractCursorMeta(incomingCursor);
+
+  // Protect a valid protobuf cursor from being overwritten by a corrupt/non-protobuf payload.
+  if (curMeta?.seq !== undefined && incMeta === undefined) {
+    return currentCursor;
+  }
+
+  // Token rotation (same account re-logged in with a fresh bot token) starts a new cursor baseline.
+  if (curMeta?.token && incMeta?.token && curMeta.token !== incMeta.token) {
+    return incomingCursor;
+  }
+
+  if (curMeta?.seq !== undefined && incMeta?.seq !== undefined && incMeta.seq < curMeta.seq) {
     return currentCursor;
   }
   return incomingCursor;

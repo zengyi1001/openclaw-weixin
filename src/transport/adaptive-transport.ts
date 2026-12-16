@@ -161,6 +161,9 @@ export class AdaptiveTransport implements UpdatesTransport {
     durationMs: number,
     externalSignal?: AbortSignal,
   ): Promise<void> {
+    if (externalSignal?.aborted) {
+      return;
+    }
     const fallbackController = new AbortController();
     const onExternalAbort = () => fallbackController.abort();
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true });

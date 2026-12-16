@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { GetUpdatesResp } from "../api/types.js";
+import { redactBody } from "../util/redact.js";
 
 import type { WebSocketLike } from "./types.js";
+import { extractCursorSeq, selectMonotonicCursor } from "./ws-frame-codec.js";
 import { WebSocketRelayTransport, buildWsUrl } from "./ws-relay-transport.js";
 
 class MockWebSocket implements WebSocketLike {
@@ -354,7 +356,7 @@ describe("WebSocketRelayTransport", () => {
     expect(cursor).toBe("cur-3");
   });
 
-  it("handles NotifyRelay scene=notify frames with non-zero cmd/seq without clobbering colliding inFlightSeq", async () => {
+  it("defers early Path A during initial Path B catch-up, then delivers NotifyRelay directly in RELAY_WAIT with ACK & 500 recovery", async () => {
     const mockWs = new MockWebSocket();
     let cursor = "cur-0";
     const receivedMsgIds: string[] = [];
@@ -390,7 +392,8 @@ describe("WebSocketRelayTransport", () => {
     expect(mockWs.sent).toHaveLength(1);
     expect(JSON.parse(mockWs.sent[0]).seq).toBe(1);
 
-    // Server pushes a NotifyRelay frame whose server-assigned seq is ALSO 1 (collides with inFlightSeq!).
+    // Early NotifyRelay frame arrives BEFORE initial Path B #1 completes (with colliding seq=1).
+    // Must NOT advance cursor or invoke onBatch out-of-order ahead of Path B #1 catch-up!
     mockWs.emitMessage({
       cmd: 123,
       seq: 1,
@@ -400,19 +403,18 @@ describe("WebSocketRelayTransport", () => {
       content: Buffer.from(
         JSON.stringify({
           ret: 0,
-          msgs: [{ message_id: 201 }],
-          get_updates_buf: "cur-notify-1",
+          msgs: [{ message_id: 999 }],
+          get_updates_buf: "cur-early-notify",
           has_more: false,
         }),
         "utf-8",
       ).toString("base64"),
     });
-    await vi.waitFor(() => expect(receivedMsgIds).toEqual(["201"]));
-    // Still waiting for Path B #1's own response -> must remain in PATH_B_SYNC.
+    expect(receivedMsgIds).toEqual([]);
+    expect(cursor).toBe("cur-0");
     expect(transport.getState()).toBe("PATH_B_SYNC");
 
-    // Now Path B #1 response arrives. Because NotifyRelay delivered msg 201 while Path B #1 was
-    // in flight, Path B #2 is immediately dispatched to ACK the persisted cursor to server KV.
+    // Path B #1 response arrives -> triggers coalesced follow-up Path B #2 because of deferred notify.
     mockWs.emitMessage({
       cmd: 0,
       seq: 1,
@@ -426,7 +428,7 @@ describe("WebSocketRelayTransport", () => {
     });
     await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2));
 
-    // Complete Path B #2 ACK -> enters RELAY_WAIT.
+    // Complete Path B #2 -> enters RELAY_WAIT.
     mockWs.emitMessage({
       cmd: 0,
       seq: 2,
@@ -434,27 +436,61 @@ describe("WebSocketRelayTransport", () => {
       content: JSON.stringify({
         ret: 0,
         msgs: [],
-        get_updates_buf: "cur-ack-2",
+        get_updates_buf: "cur-pathb-2",
         has_more: false,
       }),
     });
     await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
 
-    // Transient NotifyRelay HTTP 500 must NOT kill the WS; it triggers a Path B recovery pull (#3).
+    // Now in RELAY_WAIT: NotifyRelay delivers msg 201 directly (0 extra RTT) and sends Path B #3 ACK.
     mockWs.emitMessage({
       cmd: 123,
       seq: 2,
       scene: "notify",
       encoding: "base64",
-      http: { statusCode: 500, header: {} },
-      content: Buffer.from("upstream transient error", "utf-8").toString("base64"),
+      http: { statusCode: 200, header: {} },
+      content: Buffer.from(
+        JSON.stringify({
+          ret: 0,
+          msgs: [{ message_id: 201 }],
+          get_updates_buf: "cur-notify-201",
+          has_more: false,
+        }),
+        "utf-8",
+      ).toString("base64"),
     });
+    await vi.waitFor(() => expect(receivedMsgIds).toEqual(["201"]));
     await vi.waitFor(() => expect(mockWs.sent).toHaveLength(3));
 
-    // Path B #3 recovery succeeds and delivers msg 202.
+    // Complete Path B #3 ACK -> back to RELAY_WAIT.
     mockWs.emitMessage({
       cmd: 0,
       seq: 3,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({
+        ret: 0,
+        msgs: [],
+        get_updates_buf: "cur-ack-3",
+        has_more: false,
+      }),
+    });
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
+
+    // Transient NotifyRelay HTTP 500 must NOT kill the WS; it triggers a Path B recovery pull (#4).
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 3,
+      scene: "notify",
+      encoding: "base64",
+      http: { statusCode: 500, header: {} },
+      content: Buffer.from("upstream transient error", "utf-8").toString("base64"),
+    });
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(4));
+
+    // Path B #4 recovery succeeds and delivers msg 202.
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 4,
       http: { statusCode: 200, header: {} },
       content: JSON.stringify({
         ret: 0,
@@ -551,11 +587,11 @@ describe("WebSocketRelayTransport", () => {
         getCursor: () => "c0",
         onBatch: async () => {
           batchCount += 1;
-          if (batchCount === 1) {
+          if (batchCount === 2) {
             await new Promise<void>((r) => {
               releasePathA = r;
             });
-          } else {
+          } else if (batchCount === 3) {
             controller.abort();
           }
         },
@@ -565,7 +601,16 @@ describe("WebSocketRelayTransport", () => {
     );
 
     mockWs.emitOpen();
-    // Path A arrives first and blocks in onBatch
+    // Complete initial Path B #1 so session enters RELAY_WAIT
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c1", has_more: false }),
+    });
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
+
+    // Path A arrives in RELAY_WAIT and blocks in onBatch
     mockWs.emitMessage({
       cmd: 123,
       seq: 5,
@@ -573,22 +618,22 @@ describe("WebSocketRelayTransport", () => {
       http: { statusCode: 200, header: {} },
       content: JSON.stringify({ ret: 0, msgs: [{ message_id: 10 }], get_updates_buf: "c10" }),
     });
-    // Path B #1 wire response arrives immediately (before 40ms timeout), while Path A is still blocked
+    await vi.waitFor(() => expect(typeof releasePathA).toBe("function"));
+
+    // Release Path A -> sends Path B #2 ACK; immediately respond on wire and verify clean completion
+    releasePathA();
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2), { interval: 5 });
     mockWs.emitMessage({
       cmd: 0,
-      seq: 1,
+      seq: 2,
       http: { statusCode: 200, header: {} },
       content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c10" }),
     });
 
-    // Wait longer than wsRequestTimeoutMs (40ms) while Path A is still running
-    await new Promise((r) => setTimeout(r, 70));
-    releasePathA();
-
     const outcome = await sessionPromise;
     expect(outcome.aborted).toBe(true);
     expect(outcome.error).toBeUndefined();
-    expect(batchCount).toBe(2);
+    expect(batchCount).toBe(3);
   });
 
   it("handles HTTP 200 JSON null cleanly as protocol_error and closes WS even if onDisconnected throws", async () => {
@@ -658,5 +703,147 @@ describe("WebSocketRelayTransport", () => {
     const outcome = await sessionPromise;
     expect(outcome.error?.reason).toBe("server_disabled");
     expect(outcome.error?.code).toBe(503);
+  });
+
+  it("external close/abort genuinely waits for suspended onBatch to finish before resolving", async () => {
+    const mockWs = new MockWebSocket();
+    let releaseBatch!: () => void;
+    let batchFinished = false;
+    let sessionResolved = false;
+
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport
+      .runSessionOnce({
+        getCursor: () => "",
+        onBatch: async () => {
+          await new Promise<void>((r) => {
+            releaseBatch = r;
+          });
+          batchFinished = true;
+        },
+        onStaleToken: async () => {},
+      })
+      .then((res) => {
+        sessionResolved = true;
+        return res;
+      });
+
+    mockWs.emitOpen();
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 1 }], get_updates_buf: "c1" }),
+    });
+    await vi.waitFor(() => expect(typeof releaseBatch).toBe("function"));
+
+    // Socket closes externally while onBatch is still suspended!
+    mockWs.emitClose(1006, "network drop");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(batchFinished).toBe(false);
+    expect(sessionResolved).toBe(false);
+
+    releaseBatch();
+    const outcome = await sessionPromise;
+    expect(batchFinished).toBe(true);
+    expect(sessionResolved).toBe(true);
+    expect(outcome.error?.reason).toBe("connection_closed");
+  });
+
+  it("stops infinite has_more loop when cursor makes no progress across consecutive pages", async () => {
+    const mockWs = new MockWebSocket();
+    const controller = new AbortController();
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      wsIdleKeepaliveMs: 60_000,
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => "stuck-cursor",
+        onBatch: async () => {},
+        onStaleToken: async () => {},
+      },
+      controller.signal,
+    );
+
+    mockWs.emitOpen();
+    for (let seq = 1; seq <= 3; seq++) {
+      await vi.waitFor(() => expect(mockWs.sent).toHaveLength(seq));
+      mockWs.emitMessage({
+        cmd: 0,
+        seq,
+        http: { statusCode: 200, header: {} },
+        content: JSON.stringify({
+          ret: 0,
+          msgs: [],
+          get_updates_buf: "stuck-cursor",
+          has_more: true,
+        }),
+      });
+    }
+
+    // After 3 no-progress pages, transport must stop sending Path B and enter RELAY_WAIT.
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
+    expect(mockWs.sent).toHaveLength(3);
+
+    controller.abort();
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
+  });
+
+  it("selectMonotonicCursor resets cursor on token rotation, preserves monotonicity on same token, and rejects corrupt cursors", () => {
+    // Helper: encode GetUpdatesBuf { bytes sync_buf = 1; string token = 2; } with SyncBuf { uint64 seq = 1; }
+    const encodeVarint = (n: bigint): number[] => {
+      const out: number[] = [];
+      let v = n;
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return out;
+    };
+    const makeCursor = (seq: bigint, token?: string): string => {
+      const syncBuf = Buffer.from([0x08, ...encodeVarint(seq)]);
+      const parts: Buffer[] = [
+        Buffer.from([0x0a, ...encodeVarint(BigInt(syncBuf.length))]),
+        syncBuf,
+      ];
+      if (token !== undefined) {
+        const tokBytes = Buffer.from(token, "utf-8");
+        parts.push(Buffer.from([0x12, ...encodeVarint(BigInt(tokBytes.length))]), tokBytes);
+      }
+      return Buffer.concat(parts).toString("base64");
+    };
+
+    const oldTokSeq100 = makeCursor(100n, "tok-old");
+    const oldTokSeq50 = makeCursor(50n, "tok-old");
+    const newTokSeq70 = makeCursor(70n, "tok-new");
+    const bigSeq = makeCursor(0xffffffffffffffffn, "tok-old");
+
+    expect(extractCursorSeq(bigSeq)).toBe(0xffffffffffffffffn);
+    // Same token: reject regression
+    expect(selectMonotonicCursor(oldTokSeq100, oldTokSeq50)).toBe(oldTokSeq100);
+    // Same token: accept advance
+    expect(selectMonotonicCursor(oldTokSeq50, oldTokSeq100)).toBe(oldTokSeq100);
+    // Token rotation (re-login): accept new baseline even if seq < previous token's seq
+    expect(selectMonotonicCursor(oldTokSeq100, newTokSeq70)).toBe(newTokSeq70);
+    // Corrupt non-protobuf cursor must NOT overwrite valid protobuf cursor
+    expect(selectMonotonicCursor(oldTokSeq100, "not-base64!!!")).toBe(oldTokSeq100);
+
+    // Plain-text Bearer token & JSON get_updates_buf redaction
+    expect(redactBody("auth failed: Bearer secret-bot-token-12345 on upstream")).toBe(
+      "auth failed: Bearer <redacted> on upstream",
+    );
   });
 });
