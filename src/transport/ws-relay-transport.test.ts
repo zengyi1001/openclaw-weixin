@@ -411,7 +411,8 @@ describe("WebSocketRelayTransport", () => {
     // Still waiting for Path B #1's own response -> must remain in PATH_B_SYNC.
     expect(transport.getState()).toBe("PATH_B_SYNC");
 
-    // Now Path B #1 response arrives.
+    // Now Path B #1 response arrives. Because NotifyRelay delivered msg 201 while Path B #1 was
+    // in flight, Path B #2 is immediately dispatched to ACK the persisted cursor to server KV.
     mockWs.emitMessage({
       cmd: 0,
       seq: 1,
@@ -423,9 +424,23 @@ describe("WebSocketRelayTransport", () => {
         has_more: false,
       }),
     });
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2));
+
+    // Complete Path B #2 ACK -> enters RELAY_WAIT.
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 2,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({
+        ret: 0,
+        msgs: [],
+        get_updates_buf: "cur-ack-2",
+        has_more: false,
+      }),
+    });
     await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
 
-    // Transient NotifyRelay HTTP 500 must NOT kill the WS; it triggers a Path B recovery pull.
+    // Transient NotifyRelay HTTP 500 must NOT kill the WS; it triggers a Path B recovery pull (#3).
     mockWs.emitMessage({
       cmd: 123,
       seq: 2,
@@ -434,12 +449,12 @@ describe("WebSocketRelayTransport", () => {
       http: { statusCode: 500, header: {} },
       content: Buffer.from("upstream transient error", "utf-8").toString("base64"),
     });
-    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(3));
 
-    // Path B #2 recovery succeeds and delivers msg 202.
+    // Path B #3 recovery succeeds and delivers msg 202.
     mockWs.emitMessage({
       cmd: 0,
-      seq: 2,
+      seq: 3,
       http: { statusCode: 200, header: {} },
       content: JSON.stringify({
         ret: 0,
@@ -454,6 +469,157 @@ describe("WebSocketRelayTransport", () => {
     expect(outcome.error).toBeUndefined();
     expect(receivedMsgIds).toEqual(["201", "202"]);
     expect(cursor).toBe("cur-2");
+  });
+
+  it("ignores stale unmatched Path B seq and unrelated notify cmd frames", async () => {
+    const mockWs = new MockWebSocket();
+    const batches: GetUpdatesResp[] = [];
+    const controller = new AbortController();
+
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      wsRequestTimeoutMs: 5_000,
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => "c0",
+        onBatch: async (resp) => {
+          batches.push(resp);
+          controller.abort();
+        },
+        onStaleToken: async () => {},
+      },
+      controller.signal,
+    );
+
+    mockWs.emitOpen();
+    expect(JSON.parse(mockWs.sent[0]).seq).toBe(1);
+
+    // Unmatched stale seq=99 must be ignored (must NOT clear inFlightSeq=1 or invoke onBatch)
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 99,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 999 }], get_updates_buf: "stale" }),
+    });
+    // Unrelated notify cmd=999 must be ignored
+    mockWs.emitMessage({
+      cmd: 999,
+      seq: 1,
+      scene: "notify",
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 888 }] }),
+    });
+    expect(batches).toHaveLength(0);
+    expect(transport.getState()).toBe("PATH_B_SYNC");
+
+    // Now legitimate seq=1 response arrives
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 1 }], get_updates_buf: "c1" }),
+    });
+
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
+    expect(outcome.receivedValidResponse).toBe(true);
+    expect(batches).toHaveLength(1);
+    expect(String(batches[0]?.msgs?.[0]?.message_id)).toBe("1");
+  });
+
+  it("does not falsely time out an already-received Path B frame queued behind a slow Path A onBatch", async () => {
+    const mockWs = new MockWebSocket();
+    const controller = new AbortController();
+    let releasePathA!: () => void;
+    let batchCount = 0;
+
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      wsRequestTimeoutMs: 40,
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => "c0",
+        onBatch: async () => {
+          batchCount += 1;
+          if (batchCount === 1) {
+            await new Promise<void>((r) => {
+              releasePathA = r;
+            });
+          } else {
+            controller.abort();
+          }
+        },
+        onStaleToken: async () => {},
+      },
+      controller.signal,
+    );
+
+    mockWs.emitOpen();
+    // Path A arrives first and blocks in onBatch
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 5,
+      scene: "notify",
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [{ message_id: 10 }], get_updates_buf: "c10" }),
+    });
+    // Path B #1 wire response arrives immediately (before 40ms timeout), while Path A is still blocked
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c10" }),
+    });
+
+    // Wait longer than wsRequestTimeoutMs (40ms) while Path A is still running
+    await new Promise((r) => setTimeout(r, 70));
+    releasePathA();
+
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
+    expect(outcome.error).toBeUndefined();
+    expect(batchCount).toBe(2);
+  });
+
+  it("handles HTTP 200 JSON null cleanly as protocol_error and closes WS even if onDisconnected throws", async () => {
+    const mockWs = new MockWebSocket();
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+      onDisconnected: () => {
+        throw new Error("callback boom");
+      },
+    });
+
+    mockWs.emitOpen();
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: "null",
+    });
+
+    const outcome = await sessionPromise;
+    expect(outcome.error?.reason).toBe("protocol_error");
+    expect(mockWs.closed).toBe(true);
   });
 
   it("reports server_disabled when NotifyRelay returns HTTP 503", async () => {

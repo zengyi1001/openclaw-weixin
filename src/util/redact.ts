@@ -25,7 +25,8 @@ export function redactToken(
 }
 
 /** Field names whose values should be masked in logged JSON bodies. */
-const SENSITIVE_FIELDS = /\b(context_token|bot_token|token|authorization|Authorization)\b/;
+const SENSITIVE_FIELDS =
+  /\b(context_token|bot_token|get_updates_buf|token|authorization|Authorization)\b/;
 
 /**
  * Truncate a JSON body string to `maxLen` chars for safe logging.
@@ -35,7 +36,7 @@ export function redactBody(body: string | undefined, maxLen = DEFAULT_BODY_MAX_L
   if (!body) return "(empty)";
   // Mask values of known sensitive JSON keys: "key":"value" → "key":"<redacted>"
   const redacted = body.replace(
-    /"(context_token|bot_token|bot_spam_ticket|token|authorization|Authorization)"\s*:\s*"[^"]*"/g,
+    /"(context_token|bot_token|bot_spam_ticket|get_updates_buf|token|authorization|Authorization)"\s*:\s*"[^"]*"/g,
     '"$1":"<redacted>"',
   );
   if (redacted.length <= maxLen) return redacted;

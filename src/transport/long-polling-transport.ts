@@ -34,12 +34,25 @@ export class LongPollingTransport implements UpdatesTransport {
     let nextTimeoutMs = this.opts.longPollTimeoutMs ?? DEFAULT_LONG_POLL_TIMEOUT_MS;
     let consecutiveFailures = 0;
 
+    const sleepOrStop = async (ms: number): Promise<boolean> => {
+      try {
+        await sleepWithAbort(ms, signal);
+        return true;
+      } catch {
+        if (signal?.aborted) {
+          this.aLog.info(`LongPollingTransport stopped during backoff (aborted)`);
+          return false;
+        }
+        return false;
+      }
+    };
+
     while (!signal?.aborted) {
       let pollCompleted = false;
       try {
         const cursor = callbacks.getCursor();
         this.aLog.debug(
-          `getUpdates: get_updates_buf=${cursor.substring(0, 50)}..., timeoutMs=${nextTimeoutMs}`,
+          `getUpdates: get_updates_buf_len=${cursor.length}, timeoutMs=${nextTimeoutMs}`,
         );
         const resp = await getUpdates({
           baseUrl: this.opts.baseUrl,
@@ -89,9 +102,9 @@ export class LongPollingTransport implements UpdatesTransport {
               `getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`,
             );
             consecutiveFailures = 0;
-            await sleepWithAbort(BACKOFF_DELAY_MS, signal);
+            if (!(await sleepOrStop(BACKOFF_DELAY_MS))) return;
           } else {
-            await sleepWithAbort(RETRY_DELAY_MS, signal);
+            if (!(await sleepOrStop(RETRY_DELAY_MS))) return;
           }
           continue;
         }
@@ -110,10 +123,10 @@ export class LongPollingTransport implements UpdatesTransport {
         consecutiveFailures += 1;
         const classified = classifyFetchError(err);
         errLog(
-          `weixin getUpdates error (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}): ${String(err)} type=${classified.type} description=${classified.description}${classified.code ? ` code=${classified.code}` : ""}`,
+          `weixin getUpdates error (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}): ${redactBody(String(err))} type=${classified.type} description=${classified.description}${classified.code ? ` code=${classified.code}` : ""}`,
         );
         this.aLog.error(
-          `getUpdates error: ${String(err)}, type=${classified.type} code=${classified.code ?? "none"}, stack=${(err as Error).stack}`,
+          `getUpdates error: ${redactBody(String(err))}, type=${classified.type} code=${classified.code ?? "none"}`,
         );
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           errLog(
@@ -123,9 +136,9 @@ export class LongPollingTransport implements UpdatesTransport {
             `getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`,
           );
           consecutiveFailures = 0;
-          await sleepWithAbort(BACKOFF_DELAY_MS, signal);
+          if (!(await sleepOrStop(BACKOFF_DELAY_MS))) return;
         } else {
-          await sleepWithAbort(RETRY_DELAY_MS, signal);
+          if (!(await sleepOrStop(RETRY_DELAY_MS))) return;
         }
       }
     }

@@ -9,7 +9,11 @@ import { flushWeixinErrorNotices } from "../messaging/error-notice.js";
 import { getSyncBufFilePath } from "../storage/sync-buf.js";
 import { InboundJournal, InboundJournalError } from "../storage/inbound-journal.js";
 import { getInboundSources } from "../messaging/inbound-sources.js";
-import { createUpdatesTransport, sleepWithAbort } from "../transport/index.js";
+import {
+  createUpdatesTransport,
+  selectMonotonicCursor,
+  sleepWithAbort,
+} from "../transport/index.js";
 import type { TransportMode, WebSocketFactory } from "../transport/index.js";
 import { logger } from "../util/logger.js";
 import type { Logger } from "../util/logger.js";
@@ -80,11 +84,17 @@ export class MessageIdDedupeSet {
     this.maxSize = maxSize;
   }
 
-  /** Returns true if `id` was already seen; otherwise records it and returns false. */
-  hasOrAdd(id: string | number | undefined): boolean {
+  /** Returns true if `id` is already recorded without mutating the set. */
+  has(id: string | number | undefined): boolean {
     if (id === undefined || id === null || id === "") return false;
+    return this.seen.has(String(id));
+  }
+
+  /** Records `id` into the bounded deduplication set. */
+  add(id: string | number | undefined): void {
+    if (id === undefined || id === null || id === "") return;
     const key = String(id);
-    if (this.seen.has(key)) return true;
+    if (this.seen.has(key)) return;
     this.seen.add(key);
     if (this.seen.size > this.maxSize) {
       const oldest = this.seen.values().next().value;
@@ -92,6 +102,12 @@ export class MessageIdDedupeSet {
         this.seen.delete(oldest);
       }
     }
+  }
+
+  /** Returns true if `id` was already seen; otherwise records it and returns false. */
+  hasOrAdd(id: string | number | undefined): boolean {
+    if (this.has(id)) return true;
+    this.add(id);
     return false;
   }
 }
@@ -318,14 +334,18 @@ export async function monitorWeixinProvider(opts: MonitorWeixinOpts): Promise<vo
           const rawMsgs = resp.msgs ?? [];
           const freshMsgs: WeixinMessage[] = [];
           for (const msg of rawMsgs) {
-            if (dedupeSet.hasOrAdd(msg.message_id)) {
+            if (dedupeSet.has(msg.message_id)) {
               aLog.debug(`Skipping duplicate message_id=${String(msg.message_id)}`);
               continue;
             }
             freshMsgs.push(msg);
           }
+          const nextCursor = selectMonotonicCursor(getUpdatesBuf, resp.get_updates_buf);
           try {
-            const list = journal.accept(freshMsgs, resp.get_updates_buf);
+            const list = journal.accept(freshMsgs, nextCursor);
+            for (const msg of list) {
+              dedupeSet.add(msg.message_id);
+            }
             getUpdatesBuf = journal.cursor;
             await deliver(list);
           } catch (err) {

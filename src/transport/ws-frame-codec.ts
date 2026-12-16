@@ -11,7 +11,7 @@ import type { GetUpdatesResp } from "../api/types.js";
  *   "seq": 1,
  *   "http": {
  *     "method": "POST",
- *     "path": "/ilink/bot/ws/getupdates",
+ *     "path": "/ilink/bot/getupdates",
  *     "query": "",
  *     "header": { "Host": "...", "Authorization": "Bearer ...", ... }
  *   },
@@ -30,7 +30,7 @@ import type { GetUpdatesResp } from "../api/types.js";
  */
 
 export const WXWS_HTTP_SUBPROTOCOL = "wxws_http";
-/** AE Proxy DirectNotify cmd used to wake up a WebSocket getupdates session. */
+/** AE Proxy DirectNotify / NotifyRelay cmd for WebSocket getupdates sessions. */
 export const WXWS_NOTIFY_WAKEUP_CMD = 123;
 
 export interface WxwsHttpRequestFrame {
@@ -86,7 +86,11 @@ export function decodeWxwsHttpResponse(rawFrame: unknown): DecodedWxwsHttpRespon
   const text = frameDataToString(rawFrame);
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(text) as Record<string, unknown>;
+    const raw = JSON.parse(text);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("Expected JSON object frame");
+    }
+    parsed = raw as Record<string, unknown>;
   } catch (err) {
     throw new Error(`Invalid wxws_http JSON frame: ${String(err)}`);
   }
@@ -129,12 +133,126 @@ export function isNotifyWakeupFrame(decoded: DecodedWxwsHttpResponse): boolean {
   // Legacy DirectNotify(cmd=123) wakeup frames carry http.statusCode === 0.
   // Under websocket notify relay, Proxy executes the CGI HTTP request and returns
   // the real HTTP statusCode (200 / 4xx / 5xx) in http.statusCode with scene="notify".
-  return decoded.isNotifyPush && decoded.statusCode === 0;
+  return decoded.isNotifyPush && decoded.statusCode === 0 && decoded.cmd === WXWS_NOTIFY_WAKEUP_CMD;
 }
 
 export function parseWsGetUpdatesBody(body: string): GetUpdatesResp {
   if (!body.trim()) {
     return { ret: 0, msgs: [] };
   }
-  return parseWeixinApiJson<GetUpdatesResp>(body);
+  const parsed = parseWeixinApiJson<unknown>(body);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected GetUpdatesResp JSON object");
+  }
+  return parsed as GetUpdatesResp;
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic cursor sequence extraction (protobuf wire decoder for GetUpdatesBuf)
+//
+// GetUpdatesBuf { optional bytes sync_buf = 1; optional string token = 2; }
+// SyncBuf       { optional uint64 seq = 1; ... }
+// ---------------------------------------------------------------------------
+
+function readVarint(buf: Uint8Array, offset: number): { value: bigint; next: number } | undefined {
+  let result = 0n;
+  let shift = 0n;
+  let i = offset;
+  while (i < buf.length && shift < 64n) {
+    const byte = buf[i++]!;
+    result |= BigInt(byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return { value: result, next: i };
+    }
+    shift += 7n;
+  }
+  return undefined;
+}
+
+function skipWireValue(buf: Uint8Array, wireType: number, offset: number): number | undefined {
+  if (wireType === 0) {
+    return readVarint(buf, offset)?.next;
+  }
+  if (wireType === 1) {
+    return offset + 8 <= buf.length ? offset + 8 : undefined;
+  }
+  if (wireType === 2) {
+    const len = readVarint(buf, offset);
+    if (!len) return undefined;
+    const end = len.next + Number(len.value);
+    return end <= buf.length ? end : undefined;
+  }
+  if (wireType === 5) {
+    return offset + 4 <= buf.length ? offset + 4 : undefined;
+  }
+  return undefined;
+}
+
+function extractFieldBytes(buf: Uint8Array, targetField: number): Uint8Array | undefined {
+  let offset = 0;
+  while (offset < buf.length) {
+    const tag = readVarint(buf, offset);
+    if (!tag) return undefined;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    if (fieldNumber === targetField && wireType === 2) {
+      const len = readVarint(buf, tag.next);
+      if (!len) return undefined;
+      const end = len.next + Number(len.value);
+      if (end > buf.length) return undefined;
+      return buf.subarray(len.next, end);
+    }
+    const next = skipWireValue(buf, wireType, tag.next);
+    if (next === undefined) return undefined;
+    offset = next;
+  }
+  return undefined;
+}
+
+function extractFieldVarint(buf: Uint8Array, targetField: number): bigint | undefined {
+  let offset = 0;
+  while (offset < buf.length) {
+    const tag = readVarint(buf, offset);
+    if (!tag) return undefined;
+    const fieldNumber = Number(tag.value >> 3n);
+    const wireType = Number(tag.value & 7n);
+    if (fieldNumber === targetField && wireType === 0) {
+      return readVarint(buf, tag.next)?.value;
+    }
+    const next = skipWireValue(buf, wireType, tag.next);
+    if (next === undefined) return undefined;
+    offset = next;
+  }
+  return undefined;
+}
+
+/**
+ * Extract the monotonic `SyncBuf.seq` embedded inside a base64 `get_updates_buf` cursor.
+ * Returns `undefined` for empty, opaque, or non-protobuf cursors.
+ */
+export function extractCursorSeq(getUpdatesBuf: string | undefined): bigint | undefined {
+  if (!getUpdatesBuf) return undefined;
+  const raw = Buffer.from(getUpdatesBuf, "base64");
+  if (raw.length === 0) return undefined;
+  const syncBufBytes = extractFieldBytes(raw, 1);
+  if (!syncBufBytes || syncBufBytes.length === 0) return undefined;
+  return extractFieldVarint(syncBufBytes, 1);
+}
+
+/**
+ * Select the monotonic cursor between `currentCursor` and `incomingCursor`.
+ * Prevents out-of-order Path A / Path B responses from regressing a newer cursor backwards.
+ */
+export function selectMonotonicCursor(
+  currentCursor: string,
+  incomingCursor: string | undefined,
+): string {
+  if (!incomingCursor) return currentCursor;
+  if (!currentCursor) return incomingCursor;
+  const curSeq = extractCursorSeq(currentCursor);
+  const incSeq = extractCursorSeq(incomingCursor);
+  if (curSeq !== undefined && incSeq !== undefined && incSeq < curSeq) {
+    return currentCursor;
+  }
+  return incomingCursor;
 }

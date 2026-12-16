@@ -5,9 +5,12 @@ import {
   WXWS_NOTIFY_WAKEUP_CMD,
   decodeWxwsHttpResponse,
   encodeWxwsHttpRequest,
+  extractCursorSeq,
   isNotifyWakeupFrame,
   parseWsGetUpdatesBody,
+  selectMonotonicCursor,
 } from "./ws-frame-codec.js";
+import { redactBody } from "../util/redact.js";
 
 describe("ws-frame-codec (wxws_http)", () => {
   it("encodes Client -> Proxy HTTP POST request frame for wxws_http subprotocol", () => {
@@ -126,5 +129,54 @@ describe("ws-frame-codec (wxws_http)", () => {
 
   it("throws on malformed JSON frame", () => {
     expect(() => decodeWxwsHttpResponse("{not-json")).toThrow(/Invalid wxws_http JSON frame/);
+    expect(() => decodeWxwsHttpResponse("null")).toThrow(/Invalid wxws_http JSON frame/);
+  });
+
+  it("rejects non-object GetUpdatesResp JSON bodies such as null", () => {
+    expect(() => parseWsGetUpdatesBody("null")).toThrow(/Expected GetUpdatesResp JSON object/);
+    expect(() => parseWsGetUpdatesBody("[]")).toThrow(/Expected GetUpdatesResp JSON object/);
+  });
+
+  it("enforces strict cmd=123 for wakeup frames", () => {
+    const decoded = decodeWxwsHttpResponse(
+      JSON.stringify({
+        cmd: 999,
+        seq: 0,
+        scene: "notify",
+        http: { statusCode: 0, header: {} },
+        content: "",
+      }),
+    );
+    expect(isNotifyWakeupFrame(decoded)).toBe(false);
+  });
+
+  it("extracts SyncBuf.seq from GetUpdatesBuf and prevents cursor regression", () => {
+    // Helper to encode GetUpdatesBuf { field 1: SyncBuf { field 1: seq }, field 2: token }
+    const makeBuf = (seq: number, token = "tok"): string => {
+      const syncBuf = Buffer.from([0x08, seq]);
+      const tokBuf = Buffer.from(token, "utf-8");
+      return Buffer.concat([
+        Buffer.from([0x0a, syncBuf.length]),
+        syncBuf,
+        Buffer.from([0x12, tokBuf.length]),
+        tokBuf,
+      ]).toString("base64");
+    };
+    const c20 = makeBuf(20);
+    const c40 = makeBuf(40);
+    expect(extractCursorSeq(c20)).toBe(20n);
+    expect(extractCursorSeq(c40)).toBe(40n);
+    expect(selectMonotonicCursor(c20, c40)).toBe(c40);
+    // Out-of-order stale cursor must NEVER regress a newer cursor backwards
+    expect(selectMonotonicCursor(c40, c20)).toBe(c40);
+    expect(selectMonotonicCursor(c40, "")).toBe(c40);
+  });
+
+  it("redacts get_updates_buf in logged JSON bodies", () => {
+    const logged = redactBody(
+      '{"ret":0,"get_updates_buf":"secret-base64-containing-token","msgs":[]}',
+    );
+    expect(logged).toContain('"get_updates_buf":"<redacted>"');
+    expect(logged).not.toContain("secret-base64-containing-token");
   });
 });

@@ -100,9 +100,11 @@ export class AdaptiveTransport implements UpdatesTransport {
       const now = this.cfg.now();
       let tripReason: string | undefined;
 
+      const sessionHealthy = outcome.receivedValidResponse ?? outcome.connected;
+
       if (outcome.error?.reason === "server_disabled") {
         tripReason = "server_disabled";
-      } else if (!outcome.connected) {
+      } else if (!sessionHealthy) {
         consecutiveHandshakeFailures += 1;
         if (isHalfOpenProbe) {
           tripReason = "half_open_probe_failed";
@@ -110,7 +112,7 @@ export class AdaptiveTransport implements UpdatesTransport {
           tripReason = `handshake_failures_${consecutiveHandshakeFailures}`;
         }
       } else {
-        // Connection had succeeded, then dropped abnormally.
+        // Session had completed at least one valid business exchange, then dropped abnormally.
         consecutiveHandshakeFailures = 0;
         isHalfOpenProbe = false;
         currentCooldownMs = this.cfg.initialCooldownMs;
@@ -163,12 +165,19 @@ export class AdaptiveTransport implements UpdatesTransport {
     const onExternalAbort = () => fallbackController.abort();
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
+    let cooldownExpired = false;
     const timer = setTimeout(() => {
+      cooldownExpired = true;
       fallbackController.abort();
     }, durationMs);
 
     try {
       await this.lpTransport.run(callbacks, fallbackController.signal);
+    } catch (err) {
+      // Cooldown timer aborting LP (e.g. during retry/backoff sleep) is expected and must transition to WS probe.
+      if (!cooldownExpired && !externalSignal?.aborted) {
+        throw err;
+      }
     } finally {
       clearTimeout(timer);
       externalSignal?.removeEventListener("abort", onExternalAbort);
