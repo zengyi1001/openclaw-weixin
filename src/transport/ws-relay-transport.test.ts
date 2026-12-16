@@ -353,4 +353,144 @@ describe("WebSocketRelayTransport", () => {
     expect(receivedMsgIds).toEqual(["101", "102"]);
     expect(cursor).toBe("cur-3");
   });
+
+  it("handles NotifyRelay scene=notify frames with non-zero cmd/seq without clobbering colliding inFlightSeq", async () => {
+    const mockWs = new MockWebSocket();
+    let cursor = "cur-0";
+    const receivedMsgIds: string[] = [];
+    const controller = new AbortController();
+
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      wsIdleKeepaliveMs: 60_000,
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce(
+      {
+        getCursor: () => cursor,
+        onBatch: async (resp) => {
+          for (const m of resp.msgs ?? []) {
+            if (m.message_id !== undefined) receivedMsgIds.push(String(m.message_id));
+          }
+          if (resp.get_updates_buf) cursor = resp.get_updates_buf;
+          if (receivedMsgIds.length >= 2) {
+            controller.abort();
+          }
+        },
+        onStaleToken: async () => {},
+      },
+      controller.signal,
+    );
+
+    mockWs.emitOpen();
+    // Path B #1 is now in flight with inFlightSeq === 1.
+    expect(mockWs.sent).toHaveLength(1);
+    expect(JSON.parse(mockWs.sent[0]).seq).toBe(1);
+
+    // Server pushes a NotifyRelay frame whose server-assigned seq is ALSO 1 (collides with inFlightSeq!).
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 1,
+      scene: "notify",
+      encoding: "base64",
+      http: { statusCode: 200, header: {} },
+      content: Buffer.from(
+        JSON.stringify({
+          ret: 0,
+          msgs: [{ message_id: 201 }],
+          get_updates_buf: "cur-notify-1",
+          has_more: false,
+        }),
+        "utf-8",
+      ).toString("base64"),
+    });
+    await vi.waitFor(() => expect(receivedMsgIds).toEqual(["201"]));
+    // Still waiting for Path B #1's own response -> must remain in PATH_B_SYNC.
+    expect(transport.getState()).toBe("PATH_B_SYNC");
+
+    // Now Path B #1 response arrives.
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({
+        ret: 0,
+        msgs: [],
+        get_updates_buf: "cur-pathb-1",
+        has_more: false,
+      }),
+    });
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
+
+    // Transient NotifyRelay HTTP 500 must NOT kill the WS; it triggers a Path B recovery pull.
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 2,
+      scene: "notify",
+      encoding: "base64",
+      http: { statusCode: 500, header: {} },
+      content: Buffer.from("upstream transient error", "utf-8").toString("base64"),
+    });
+    await vi.waitFor(() => expect(mockWs.sent).toHaveLength(2));
+
+    // Path B #2 recovery succeeds and delivers msg 202.
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 2,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({
+        ret: 0,
+        msgs: [{ message_id: 202 }],
+        get_updates_buf: "cur-2",
+        has_more: false,
+      }),
+    });
+
+    const outcome = await sessionPromise;
+    expect(outcome.aborted).toBe(true);
+    expect(outcome.error).toBeUndefined();
+    expect(receivedMsgIds).toEqual(["201", "202"]);
+    expect(cursor).toBe("cur-2");
+  });
+
+  it("reports server_disabled when NotifyRelay returns HTTP 503", async () => {
+    const mockWs = new MockWebSocket();
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      token: "bot-tok",
+      accountId: "acc-1",
+      webSocketFactory: () => mockWs,
+    });
+
+    const sessionPromise = transport.runSessionOnce({
+      getCursor: () => "",
+      onBatch: async () => {},
+      onStaleToken: async () => {},
+    });
+
+    mockWs.emitOpen();
+    mockWs.emitMessage({
+      cmd: 0,
+      seq: 1,
+      http: { statusCode: 200, header: {} },
+      content: JSON.stringify({ ret: 0, msgs: [], get_updates_buf: "c1", has_more: false }),
+    });
+    await vi.waitFor(() => expect(transport.getState()).toBe("RELAY_WAIT"));
+
+    mockWs.emitMessage({
+      cmd: 123,
+      seq: 7,
+      scene: "notify",
+      encoding: "base64",
+      http: { statusCode: 503, header: {} },
+      content: Buffer.from("service unavailable", "utf-8").toString("base64"),
+    });
+
+    const outcome = await sessionPromise;
+    expect(outcome.error?.reason).toBe("server_disabled");
+    expect(outcome.error?.code).toBe(503);
+  });
 });

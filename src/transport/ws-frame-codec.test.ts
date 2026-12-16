@@ -106,6 +106,24 @@ describe("ws-frame-codec (wxws_http)", () => {
     expect(isNotifyWakeupFrame(decoded)).toBe(true);
   });
 
+  it("does not misclassify NotifyRelay HTTP 500 error frame (cmd=123, statusCode=500) as wakeup", () => {
+    const raw = JSON.stringify({
+      cmd: WXWS_NOTIFY_WAKEUP_CMD,
+      seq: 555,
+      scene: "notify",
+      encoding: "base64",
+      http: { statusCode: 500, header: {} },
+      content: Buffer.from("internal error", "utf-8").toString("base64"),
+    });
+
+    const decoded = decodeWxwsHttpResponse(raw);
+    expect(decoded.isNotifyPush).toBe(true);
+    expect(decoded.cmd).toBe(123);
+    expect(decoded.seq).toBe(555);
+    expect(decoded.statusCode).toBe(500);
+    expect(isNotifyWakeupFrame(decoded)).toBe(false);
+  });
+
   it("throws on malformed JSON frame", () => {
     expect(() => decodeWxwsHttpResponse("{not-json")).toThrow(/Invalid wxws_http JSON frame/);
   });

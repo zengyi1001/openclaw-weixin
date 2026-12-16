@@ -343,12 +343,44 @@ export class WebSocketRelayTransport implements UpdatesTransport {
             return;
           }
 
-          if (!decoded.isNotifyPush || decoded.seq === inFlightSeq) {
+          // Under websocket notify relay, scene="notify" frames carry server-assigned data_seq
+          // which lives in a separate sequence space from client Path B seqs — never clear inFlightSeq.
+          if (!decoded.isNotifyPush) {
             inFlightSeq = undefined;
             clearRequestTimer();
           }
 
           if (decoded.statusCode < 200 || decoded.statusCode >= 300) {
+            if (decoded.isNotifyPush) {
+              callbacks.onHeartbeat?.();
+              if (decoded.statusCode === 503) {
+                this.aLog.warn(
+                  `WebSocketRelayTransport: notify relay returned HTTP 503 (cmd=${decoded.cmd} seq=${decoded.seq})`,
+                );
+                finish({
+                  connected,
+                  staleToken: false,
+                  aborted: false,
+                  error: new WsTransportError(
+                    "server_disabled",
+                    `WebSocket notify relay HTTP 503`,
+                    503,
+                  ),
+                });
+                return;
+              }
+              if (decoded.statusCode >= 500) {
+                this.aLog.warn(
+                  `WebSocketRelayTransport: transient notify relay HTTP ${decoded.statusCode} (cmd=${decoded.cmd} seq=${decoded.seq}), triggering Path B recovery pull`,
+                );
+                if (inFlightSeq !== undefined) {
+                  pendingNotifyPull = true;
+                } else {
+                  sendPathBRequest();
+                }
+                return;
+              }
+            }
             finish({
               connected,
               staleToken: false,
@@ -436,11 +468,15 @@ export class WebSocketRelayTransport implements UpdatesTransport {
           if (settled || signal?.aborted) return;
 
           if (resp.has_more || pendingNotifyPull) {
-            const reason = resp.has_more ? "has_more=true" : "queued notify wakeup";
-            this.aLog.debug(
-              `WebSocketRelayTransport: ${reason}, sending immediate catch-up Path B`,
-            );
-            sendPathBRequest();
+            if (inFlightSeq !== undefined) {
+              pendingNotifyPull = true;
+            } else {
+              const reason = resp.has_more ? "has_more=true" : "queued notify wakeup";
+              this.aLog.debug(
+                `WebSocketRelayTransport: ${reason}, sending immediate catch-up Path B`,
+              );
+              sendPathBRequest();
+            }
           } else if (inFlightSeq === undefined) {
             this.state = "RELAY_WAIT";
             resetIdleTimer();

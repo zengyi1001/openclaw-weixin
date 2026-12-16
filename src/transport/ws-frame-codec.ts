@@ -126,11 +126,10 @@ export function decodeWxwsHttpResponse(rawFrame: unknown): DecodedWxwsHttpRespon
 }
 
 export function isNotifyWakeupFrame(decoded: DecodedWxwsHttpResponse): boolean {
-  return (
-    decoded.isNotifyPush &&
-    (decoded.statusCode === 0 ||
-      (decoded.cmd === WXWS_NOTIFY_WAKEUP_CMD && decoded.statusCode !== 200))
-  );
+  // Legacy DirectNotify(cmd=123) wakeup frames carry http.statusCode === 0.
+  // Under websocket notify relay, Proxy executes the CGI HTTP request and returns
+  // the real HTTP statusCode (200 / 4xx / 5xx) in http.statusCode with scene="notify".
+  return decoded.isNotifyPush && decoded.statusCode === 0;
 }
 
 export function parseWsGetUpdatesBody(body: string): GetUpdatesResp {
