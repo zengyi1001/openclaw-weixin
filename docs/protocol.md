@@ -401,8 +401,17 @@ Response:
 | `msgs` | `WeixinMessage[]` | Inbound messages |
 | `get_updates_buf` | `string` | Cursor to send in the next request |
 | `longpolling_timeout_ms` | `number` | Optional server-suggested timeout in milliseconds |
+| `has_more` | `boolean` | Optional; in WebSocket mode, indicates additional buffered messages are available immediately |
 
 `sync_buf` remains deprecated in the TypeScript types. The current request builder sends only `get_updates_buf`, and the monitor does not use `sync_buf` as a response fallback. It saves a returned cursor only when `get_updates_buf` is nonempty.
+
+#### WebSocket mode and online presence keepalive
+
+When `transportMode` is `"auto"` (default) or `"websocket"`, the plugin connects to `wss://<host>/ilink/bot/ws` (subprotocol `wxws-http-v1`) and sends `POST /ilink/bot/getupdates` frames with header `X-WX-Transport-Mode: ws` over the same connection.
+
+- **Non-blocking responses**: In WebSocket mode, `getUpdates` returns immediately instead of holding a long-poll request open. When new messages arrive, the server pushes a notify/wakeup frame on the WebSocket, and the client follows up with a `getUpdates` request to fetch/ACK the updated `get_updates_buf` cursor (and drains any remaining pages while `has_more` is `true`).
+- **Fallback**: In `"auto"` mode, if the WebSocket handshake fails or the server returns `ret: -503` / HTTP `503`, the plugin falls back to HTTP long-polling and probes WebSocket again after a cooldown.
+- **Online presence keepalive (integration guidance)**: The backend refreshes the bot's online status when it receives client-initiated `getUpdates` requests, and marks the bot offline after roughly **60 seconds** of inactivity. If your client cares about maintaining a continuously online presence indicator while idle on WebSocket, it must send a periodic `getUpdates` keepalive request within that window. Client behavior: this plugin sends an idle `getUpdates` keepalive every **45 seconds** by default (`wsIdleKeepaliveMs = 45_000`), leaving margin for network jitter and message-handling latency.
 
 ### `sendMessage`
 

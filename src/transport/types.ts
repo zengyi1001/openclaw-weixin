@@ -67,7 +67,10 @@ export interface UpdatesTransportOptions {
   wsConnectTimeoutMs?: number;
   /** Max time to wait for a Path B sync response before treating link as dead. Default: 30_000. */
   wsRequestTimeoutMs?: number;
-  /** Idle keepalive Path B interval in ms to keep the WebSocket relay session alive. Default: 120_000. */
+  /**
+   * Idle keepalive Path B interval in ms to keep the WebSocket relay session alive
+   * and refresh server-side online presence (recommended <= 45_000ms). Default: 45_000.
+   */
   wsIdleKeepaliveMs?: number;
   /** Optional custom WebSocket constructor (defaults to globalThis.WebSocket). */
   webSocketFactory?: WebSocketFactory;

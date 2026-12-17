@@ -28,7 +28,12 @@ const DEFAULT_WS_PATH = "/ilink/bot/ws";
 const DEFAULT_WS_GETUPDATES_PATH = "/ilink/bot/getupdates";
 const DEFAULT_WS_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_WS_REQUEST_TIMEOUT_MS = 30_000;
-const DEFAULT_WS_IDLE_KEEPALIVE_MS = 120_000;
+/**
+ * Default idle keepalive Path B interval (45s).
+ * Keeps the WebSocket relay session active and refreshes server-side bot online presence
+ * well within the 60s inactivity window.
+ */
+export const DEFAULT_WS_IDLE_KEEPALIVE_MS = 45_000;
 const WS_SERVER_DISABLED_RET = -503;
 const WS_INVALID_RELAY_NONCE_RET = -403;
 const MAX_CONSECUTIVE_NO_PROGRESS_HAS_MORE = 3;

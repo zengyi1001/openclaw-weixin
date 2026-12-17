@@ -403,8 +403,17 @@ POST /ilink/bot/getupdates
 | `msgs` | `WeixinMessage[]` | 收到的消息 |
 | `get_updates_buf` | `string` | 下次请求需要回传的游标 |
 | `longpolling_timeout_ms` | `number` | 服务端建议的下次超时时间，单位为 ms |
+| `has_more` | `boolean` | 可选；WebSocket 模式下指示服务端还有更多积压消息可立即拉取 |
 
 `sync_buf` 在 TypeScript 类型中保留并标记为废弃。当前请求构造只发送 `get_updates_buf`，monitor 也不会回退读取响应中的 `sync_buf`。只有返回的 `get_updates_buf` 非空时，才保存并更新游标。
+
+#### WebSocket 模式与在线状态保活
+
+当 `transportMode` 为 `"auto"`（默认）或 `"websocket"` 时，插件会连接 `wss://<host>/ilink/bot/ws`（子协议 `wxws-http-v1`），并在同一条连接内发送携带请求头 `X-WX-Transport-Mode: ws` 的 `POST /ilink/bot/getupdates` 帧。
+
+- **非阻塞即时返回**：WebSocket 模式下，`getUpdates` 会立即返回而不再挂起长轮询。有新消息到达时，服务端通过 WebSocket 下发推送或唤醒帧，客户端随后在同一连接内发起 `getUpdates` 完成消息拉取或已读游标 ACK（并在 `has_more` 为 `true` 时连续拉取剩余批次）。
+- **自动回退**：在 `"auto"` 模式下，如果 WebSocket 握手失败，或服务端返回 `ret: -503` / HTTP `503`，插件会自动回退到 HTTP 长轮询，并在冷却期后重新探测 WebSocket。
+- **在线状态定期刷新（接入建议）**：后端通过客户端主动发起的 `getUpdates` 请求刷新 Bot 的在线状态；若超过约 **60 秒**未收到客户端 `getUpdates`，服务端会将 Bot 判定为离线。因此，**如果接入方关心在微信侧保持持续在线状态**，在 WebSocket 空闲期间仍需定期发送 `getUpdates` 保活请求以刷新在线态。客户端行为：本插件默认每 **45 秒** 发送一次空闲 `getUpdates` 保活（`wsIdleKeepaliveMs = 45_000`），为网络抖动和消息处理耗时预留安全余量。
 
 ### `sendMessage`
 

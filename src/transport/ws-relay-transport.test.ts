@@ -6,7 +6,11 @@ import { redactBody } from "../util/redact.js";
 import { createUpdatesTransport, sleepWithAbort } from "./index.js";
 import type { WebSocketLike } from "./types.js";
 import { extractCursorSeq, selectMonotonicCursor } from "./ws-frame-codec.js";
-import { WebSocketRelayTransport, buildWsUrl } from "./ws-relay-transport.js";
+import {
+  DEFAULT_WS_IDLE_KEEPALIVE_MS,
+  WebSocketRelayTransport,
+  buildWsUrl,
+} from "./ws-relay-transport.js";
 
 class MockWebSocket implements WebSocketLike {
   readyState = 0;
@@ -1706,5 +1710,10 @@ describe("WebSocketRelayTransport", () => {
     const errOutcome = await pErr;
     expect(errOutcome.error?.reason).toBe("handshake_failed");
     expect(errOutcome.error?.message).toContain("ECONNREFUSED");
+  });
+
+  it("uses 45s default idle keepalive interval to stay within the 60s server presence window", () => {
+    expect(DEFAULT_WS_IDLE_KEEPALIVE_MS).toBe(45_000);
+    expect(DEFAULT_WS_IDLE_KEEPALIVE_MS).toBeLessThan(60_000);
   });
 });
