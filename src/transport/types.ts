@@ -4,6 +4,10 @@ export type TransportMode = "auto" | "websocket" | "longpolling";
 
 export type ActiveTransportName = "websocket" | "longpolling";
 
+export function isInvalidSyncCursor(resp: GetUpdatesResp): boolean {
+  return resp.ret === -409 || resp.errcode === -409;
+}
+
 export interface UpdatesTransportCallbacks {
   /** Return the latest persisted `get_updates_buf` cursor. */
   getCursor: () => string;

@@ -1716,4 +1716,69 @@ describe("WebSocketRelayTransport", () => {
     expect(DEFAULT_WS_IDLE_KEEPALIVE_MS).toBe(45_000);
     expect(DEFAULT_WS_IDLE_KEEPALIVE_MS).toBeLessThan(60_000);
   });
+
+  it("silently drops the first and repeated -409 without disrupting Path B or reconnecting", async () => {
+    vi.useFakeTimers();
+    const ac = new AbortController();
+    const ws = new MockWebSocket();
+    const factory = vi.fn(() => ws);
+    const transport = new WebSocketRelayTransport({
+      baseUrl: "https://ilinkai.weixin.qq.com",
+      accountId: "acc-409",
+      webSocketFactory: factory,
+    });
+    let cursor = "cur-106";
+    const onBatch = vi.fn(async (resp: GetUpdatesResp) => {
+      if (resp.get_updates_buf) cursor = resp.get_updates_buf;
+    });
+    const onDisconnected = vi.fn();
+    const run = transport.run(
+      { getCursor: () => cursor, onBatch, onDisconnected, onStaleToken: async () => {} },
+      ac.signal,
+    );
+    const reply = async (seq: number, body: GetUpdatesResp, push = false) => {
+      ws.emitMessage({
+        cmd: push ? 123 : 0,
+        ...(push ? { scene: "notify" } : {}),
+        seq,
+        http: { statusCode: 200 },
+        content: JSON.stringify(body),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const sentCursors = () => ws.sent.map((raw) => JSON.parse(JSON.parse(raw).content).get_updates_buf);
+    const wake = () => ws.emitMessage({ cmd: 123, seq: 0, scene: "notify", http: { statusCode: 0 } });
+    try {
+      ws.emitOpen();
+      await reply(999, { ret: -409 });
+      await reply(0, { ret: -409 }, true);
+      expect(transport.getState()).toBe("PATH_B_SYNC");
+      wake();
+      await reply(1, { ret: -409, get_updates_buf: "", has_more: true });
+      expect(transport.getState()).toBe("RELAY_WAIT");
+      await vi.advanceTimersByTimeAsync(DEFAULT_WS_IDLE_KEEPALIVE_MS - 1);
+      expect(sentCursors()).toEqual(["cur-106"]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sentCursors()).toEqual(["cur-106", "cur-106"]);
+
+      await reply(2, { errcode: -409 });
+      expect(transport.getState()).toBe("RELAY_WAIT");
+      expect(onBatch).not.toHaveBeenCalled();
+      expect(ws.sent).toHaveLength(2);
+      wake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sentCursors()).toEqual(["cur-106", "cur-106", "cur-106"]);
+      await reply(3, { ret: 0, msgs: [{ message_id: 107 }], get_updates_buf: "cur-107" });
+      expect(sentCursors().at(-1)).toBe("cur-107");
+      await reply(4, { ret: 0, msgs: [] });
+      expect(transport.getState()).toBe("RELAY_WAIT");
+      expect(ws.closed).toBe(false);
+      expect(factory).toHaveBeenCalledTimes(1);
+      expect(onDisconnected).not.toHaveBeenCalled();
+    } finally {
+      ac.abort();
+      await run;
+      vi.useRealTimers();
+    }
+  });
 });

@@ -4,10 +4,14 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({ updates: vi.fn(), process: vi.fn(), config: vi.fn() }));
-vi.mock("../api/api.js", () => ({
-  getUpdates: state.updates,
-  classifyFetchError: () => ({ type: "network", description: "test" }),
-}));
+vi.mock("../api/api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/api.js")>();
+  return {
+    ...actual,
+    getUpdates: state.updates,
+    classifyFetchError: () => ({ type: "network", description: "test" }),
+  };
+});
 vi.mock("../api/config-cache.js", () => ({
   WeixinConfigManager: class {
     getForUser(...args: unknown[]) {
@@ -226,4 +230,128 @@ it("does not replay executed work if persisting completion fails", async () => {
   expect(state.process).not.toHaveBeenCalled();
   next.controller.abort();
   await next.done;
+});
+
+// GetUpdatesBuf with a single-byte sequence and token "A".
+const cursorFor = (seq: number) => Buffer.from([10, 2, 8, seq, 18, 1, 65]).toString("base64");
+
+it.each(["websocket", "auto"] as const)(
+  "keeps the journal across -409 and restart, then drains pages in %s mode",
+  async (mode) => {
+    const file = getSyncBufFilePath("bot");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const original = JSON.stringify({
+      get_updates_buf: cursorFor(100),
+      inbound: { version: 1, records: [], recent: [JSON.stringify(["user", "done-99"])] },
+    });
+    fs.writeFileSync(file, original);
+    const sent: string[] = [];
+    const responses = [
+      { ret: -409, msgs: [text("ignored")], get_updates_buf: "" },
+      { ret: 0, msgs: [text("done-99"), text("101")], get_updates_buf: cursorFor(101), has_more: true },
+      { ret: 0, msgs: [text("102")], get_updates_buf: cursorFor(102) },
+      { ret: 0, msgs: [], get_updates_buf: cursorFor(101) },
+    ];
+    const run = (controller: AbortController) => {
+      controllers.push(controller);
+      return monitorWeixinProvider({
+        accountId: "bot",
+        baseUrl: "https://invalid.test",
+        cdnBaseUrl: "https://invalid.test",
+        token: "A",
+        transportMode: mode,
+        config: { messages: { inbound: { debounceMs: 0 } } },
+        channelRuntime: {} as any,
+        abortSignal: controller.signal,
+        webSocketFactory: () => {
+          const socket = new EventTarget();
+          queueMicrotask(() => socket.dispatchEvent(new Event("open")));
+          return Object.assign(socket, {
+            readyState: 1,
+            close() {},
+            send(raw: string | Uint8Array) {
+              const frame = JSON.parse(Buffer.from(raw).toString());
+              sent.push(JSON.parse(frame.content).get_updates_buf);
+              const body = responses.shift();
+              if (!body) return;
+              const data = JSON.stringify({
+                seq: frame.seq,
+                http: { statusCode: 200 },
+                content: JSON.stringify(body),
+              });
+              queueMicrotask(() => socket.dispatchEvent(new MessageEvent("message", { data })));
+            },
+          });
+        },
+      });
+    };
+    const first = new AbortController();
+    const firstRun = run(first);
+    await until(() => sent.length > 0);
+    await tick();
+    first.abort();
+    await firstRun;
+    expect(sent).toEqual([cursorFor(100)]);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+    expect(state.process).not.toHaveBeenCalled();
+
+    const second = new AbortController();
+    const secondRun = run(second);
+    await until(() => sent.length >= 4 && state.process.mock.calls.length >= 2);
+    await tick();
+    second.abort();
+    await secondRun;
+    expect(sent).toEqual([100, 100, 101, 102].map(cursorFor));
+    expect(state.process.mock.calls.map(([msg]) => msg.message_id)).toEqual(["101", "102"]);
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).get_updates_buf).toBe(cursorFor(102));
+    expect(state.updates).not.toHaveBeenCalled();
+  },
+);
+
+it("silently backs off on LP -409 and retries with the same persisted cursor", async () => {
+  const file = getSyncBufFilePath("bot");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const original = JSON.stringify({ get_updates_buf: cursorFor(106) });
+  fs.writeFileSync(file, original);
+  state.updates
+    .mockResolvedValueOnce({ ret: -409, msgs: [text("ignored")], get_updates_buf: "" })
+    .mockResolvedValueOnce({ errcode: -409 })
+    .mockResolvedValueOnce({ ret: -409 })
+    .mockResolvedValueOnce({ ret: 0, msgs: [], get_updates_buf: cursorFor(107) })
+    .mockImplementation(({ abortSignal }) => new Promise((resolve) => {
+      abortSignal.addEventListener("abort", () => resolve({ ret: 0 }), { once: true });
+    }));
+  const controller = new AbortController();
+  const error = vi.fn();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const done = monitorWeixinProvider({
+    accountId: "bot",
+    baseUrl: "https://invalid.test",
+    cdnBaseUrl: "https://invalid.test",
+    token: "A",
+    transportMode: "longpolling",
+    config: {},
+    channelRuntime: {} as any,
+    runtime: { error } as any,
+    abortSignal: controller.signal,
+  });
+  try {
+    await tick();
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(state.updates).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(32_000);
+    expect(state.updates).toHaveBeenCalledTimes(3);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+    expect(state.process).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.updates.mock.calls.map(([req]) => req.get_updates_buf)).toEqual(
+      [106, 106, 106, 106, 107].map(cursorFor),
+    );
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).get_updates_buf).toBe(cursorFor(107));
+  } finally {
+    controller.abort();
+    await done;
+    vi.useRealTimers();
+  }
 });

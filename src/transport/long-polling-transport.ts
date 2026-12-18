@@ -4,7 +4,7 @@ import { logger } from "../util/logger.js";
 import type { Logger } from "../util/logger.js";
 import { redactBody } from "../util/redact.js";
 
-import { sleepWithAbort } from "./types.js";
+import { isInvalidSyncCursor, sleepWithAbort } from "./types.js";
 import type {
   UpdatesTransport,
   UpdatesTransportCallbacks,
@@ -47,6 +47,17 @@ export class LongPollingTransport implements UpdatesTransport {
       }
     };
 
+    const waitAfterFailure = (silent = false) => {
+      if (consecutiveFailures < MAX_CONSECUTIVE_FAILURES) return sleepOrStop(RETRY_DELAY_MS);
+      if (!silent) {
+        const message = `getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`;
+        errLog(`weixin ${message}`);
+        this.aLog.error(message);
+      }
+      consecutiveFailures = 0;
+      return sleepOrStop(BACKOFF_DELAY_MS);
+    };
+
     while (!signal?.aborted) {
       let pollCompleted = false;
       try {
@@ -68,6 +79,14 @@ export class LongPollingTransport implements UpdatesTransport {
         if (signal?.aborted) {
           return;
         }
+        const isStaleToken =
+          resp.errcode === STALE_TOKEN_ERRCODE || resp.ret === STALE_TOKEN_ERRCODE;
+        if (!isStaleToken && isInvalidSyncCursor(resp)) {
+          // Keep the cursor and throttle retries even when the server rejects a poll immediately.
+          consecutiveFailures += 1;
+          if (!(await waitAfterFailure(true))) return;
+          continue;
+        }
         this.aLog.debug(
           `getUpdates response: ret=${resp.ret}, msgs=${resp.msgs?.length ?? 0}, get_updates_buf_length=${resp.get_updates_buf?.length ?? 0}`,
         );
@@ -82,8 +101,6 @@ export class LongPollingTransport implements UpdatesTransport {
           (resp.errcode !== undefined && resp.errcode !== 0);
         if (isApiError) {
           callbacks.onDisconnected?.();
-          const isStaleToken =
-            resp.errcode === STALE_TOKEN_ERRCODE || resp.ret === STALE_TOKEN_ERRCODE;
           if (isStaleToken) {
             consecutiveFailures = 0;
             await callbacks.onStaleToken();
@@ -98,18 +115,7 @@ export class LongPollingTransport implements UpdatesTransport {
           this.aLog.error(
             `getUpdates failed: ret=${resp.ret} errcode=${resp.errcode} errmsg=${safeErrmsg} response=${redactBody(JSON.stringify(resp))}`,
           );
-          if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-            errLog(
-              `weixin getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`,
-            );
-            this.aLog.error(
-              `getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`,
-            );
-            consecutiveFailures = 0;
-            if (!(await sleepOrStop(BACKOFF_DELAY_MS))) return;
-          } else {
-            if (!(await sleepOrStop(RETRY_DELAY_MS))) return;
-          }
+          if (!(await waitAfterFailure())) return;
           continue;
         }
 
@@ -132,18 +138,7 @@ export class LongPollingTransport implements UpdatesTransport {
         this.aLog.error(
           `getUpdates error: ${redactBody(String(err))}, type=${classified.type} code=${classified.code ?? "none"}`,
         );
-        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          errLog(
-            `weixin getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`,
-          );
-          this.aLog.error(
-            `getUpdates: ${MAX_CONSECUTIVE_FAILURES} consecutive failures, backing off 30s`,
-          );
-          consecutiveFailures = 0;
-          if (!(await sleepOrStop(BACKOFF_DELAY_MS))) return;
-        } else {
-          if (!(await sleepOrStop(RETRY_DELAY_MS))) return;
-        }
+        if (!(await waitAfterFailure())) return;
       }
     }
   }

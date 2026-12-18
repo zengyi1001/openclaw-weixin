@@ -6,7 +6,7 @@ import { logger } from "../util/logger.js";
 import type { Logger } from "../util/logger.js";
 import { redactBody, redactUrl } from "../util/redact.js";
 
-import { sleepWithAbort, WsTransportError } from "./types.js";
+import { isInvalidSyncCursor, sleepWithAbort, WsTransportError } from "./types.js";
 import type {
   UpdatesTransport,
   UpdatesTransportCallbacks,
@@ -599,6 +599,16 @@ export class WebSocketRelayTransport implements UpdatesTransport {
                   pendingNotifyPull = true;
                 } else {
                   sendPathBRequest(true);
+                }
+                return;
+              }
+
+              if (isInvalidSyncCursor(resp)) {
+                // Keep the cursor and socket. A push must not interrupt an active Path B.
+                if (inFlightSeq === undefined) {
+                  pendingNotifyPull = false;
+                  this.state = "RELAY_WAIT";
+                  resetIdleTimer();
                 }
                 return;
               }
